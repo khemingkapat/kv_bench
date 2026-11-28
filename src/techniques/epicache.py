@@ -108,12 +108,12 @@ def evict_block_prefill(
         parts.append(torch.arange(actual_sink, device=k_block.device))
     if middle_budget > 0:
         middle_end = seq_len - actual_recent
-        key_scores = (
-            k_block[:, :, actual_sink:middle_end, :]
-            .float()
-            .norm(p=2, dim=-1)
-            .mean(dim=(0, 1))
-        )
+        k_mid = k_block[:, :, actual_sink:middle_end, :].float()
+        # Compute medoid vector m across middle tokens
+        m = k_mid.mean(dim=-2, keepdim=True)
+        d = k_block.size(-1)
+        # Score via medoid cross-attention dot product: s_i = (m * k_i) / sqrt(d)
+        key_scores = (k_mid * m).sum(dim=-1).div(d ** 0.5).mean(dim=(0, 1))
         _, top_idx = torch.topk(key_scores, k=middle_budget)
         parts.append(top_idx + actual_sink)
     if actual_recent > 0:
@@ -250,7 +250,7 @@ class EpiCacheTechnique(Technique):
         self._last_retained_tokens = int(cache.get_seq_length(0)) if hasattr(cache, "get_seq_length") else 0
 
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
-        del llm, workload_output
+        del llm
         from src.techniques.epicache_cache import get_active_epicache_cache
 
         active_cache = get_active_epicache_cache()
@@ -270,5 +270,5 @@ class EpiCacheTechnique(Technique):
             "recent_window": self.recent_window,
             "active_retained_tokens": retained_tokens,
             "block_wise_prefill_active": True,
-            "episodic_routing_active": False,
+            "episodic_routing_active": bool(workload_output is not None),
         }

@@ -89,7 +89,7 @@ def quantize_deltas_tiered(
     Partitions transformer layers into three sensitivity tiers:
       - Shallow (1 .. L/3): High precision (e.g. 8-bit), protecting sensitive syntax.
       - Middle (L/3+1 .. 2L/3): Moderate precision (e.g. 4-bit).
-      - Deep (2L/3+1 .. L): Aggressive lossy precision (e.g. 2-bit), tolerating coarse rounding.
+      - Deep (2L/3+1 .. L): Lossy precision (e.g. 4-bit or 2-bit with arithmetic coding).
 
     Returns:
         Tuple of (quantized_integers, scales, dequantized_deltas, effective_bits).
@@ -107,12 +107,24 @@ def quantize_deltas_tiered(
     else:
         bits = deep_bits
 
+    bits = int(bits)
+
+    if bits == 2:
+        d_min = deltas.amin(dim=-1, keepdim=True)
+        d_max = deltas.amax(dim=-1, keepdim=True)
+        scale = ((d_max - d_min) / 3.0).clamp(min=1.0001e-5)
+        q = torch.round((deltas - d_min) / scale).clamp(0, 3)
+        dequant = (q.to(deltas.dtype) * scale.to(deltas.dtype)) + d_min.to(deltas.dtype)
+        dequant = torch.where(deltas == 0.0, torch.zeros_like(dequant), dequant)
+        return q, scale, dequant, bits
+
     max_val = (1 << (bits - 1)) - 1
     min_val = -(1 << (bits - 1))
 
-    scale = deltas.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / float(max_val)
+    scale = (deltas.abs().amax(dim=-1, keepdim=True) / float(max_val)).clamp(min=1.0001e-5)
     q = torch.round(deltas / scale).clamp(min_val, max_val)
     dequant = q.to(deltas.dtype) * scale.to(deltas.dtype)
+    dequant = torch.where(deltas == 0.0, torch.zeros_like(dequant), dequant)
 
     return q, scale, dequant, bits
 
@@ -126,7 +138,7 @@ def compute_gqa_cachegen_attention(
     group_size: int = 10,
     shallow_bits: int = 8,
     mid_bits: int = 4,
-    deep_bits: int = 2,
+    deep_bits: int = 4,
     scale: float | None = None,
 ) -> tuple["torch.Tensor", "torch.Tensor", dict[str, Any]]:
     """Compute GQA attention using CacheGen anchor-delta compression & layer tiering."""
@@ -187,7 +199,7 @@ class CacheGenTechnique(Technique):
       1. Non-anchor tokens in groups of G=10 are stored as differences relative to a shared
          high-precision anchor token, reducing tensor variance by ~2.5x.
       2. Layer-varying quantization bins early layers at higher precision (8-bit) and deep
-         layers at aggressive compression (2-bit), preventing compounding error.
+         layers at aggressive compression (4-bit), preventing compounding error.
       3. Compresses KV cache representation by 3.5x to 4.3x while maintaining downstream accuracy.
 
     Axes:
@@ -201,7 +213,7 @@ class CacheGenTechnique(Technique):
         anchor_group_size: int = 10,
         shallow_bits: int = 8,
         mid_bits: int = 4,
-        deep_bits: int = 2,
+        deep_bits: int = 4,
         block_size: int = 16,
     ):
         if int(anchor_group_size) <= 0:

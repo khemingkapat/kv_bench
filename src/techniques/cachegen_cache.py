@@ -44,7 +44,7 @@ class CacheGenLayer(DynamicLayer):
         anchor_group_size: int = 10,
         shallow_bits: int = 8,
         mid_bits: int = 4,
-        deep_bits: int = 2,
+        deep_bits: int = 4,
     ):
         self._keys_fallback: torch.Tensor | None = None
         self._values_fallback: torch.Tensor | None = None
@@ -339,7 +339,7 @@ class CacheGenCache(Cache):
         anchor_group_size: int = 10,
         shallow_bits: int = 8,
         mid_bits: int = 4,
-        deep_bits: int = 2,
+        deep_bits: int = 4,
     ):
         self.total_layers = int(total_layers)
         self.anchor_group_size = int(anchor_group_size)

@@ -463,6 +463,93 @@ class FlexGenKVLayer(DynamicLayer):
 
         return full_k, full_v
 
+    def compute_delegated_decode_attention(
+        self, query: torch.Tensor
+    ) -> tuple[torch.Tensor, int]:
+        """Compute delegated decode attention across CPU offloaded tier and GPU active tier.
+
+        During decode (q_len == 1), only the query tensor is sent over PCIe to CPU Host RAM.
+        Attention is computed independently on CPU and GPU, then merged via online softmax.
+        Returns:
+            (attn_out, transfer_bytes)
+        """
+        transfer_bytes = query.nelement() * query.element_size()
+        batch, num_q, q_len, head_dim = query.shape
+
+        # 1. GPU tier attention (active tokens)
+        gpu_out: torch.Tensor | None = None
+        gpu_max: torch.Tensor | None = None
+        gpu_lse: torch.Tensor | None = None
+
+        if self.gpu_keys is not None and self.gpu_keys.shape[-2] > 0:
+            num_kv = self.gpu_keys.shape[1]
+            group_size = num_q // num_kv
+            k_gpu = self.gpu_keys
+            v_gpu = self.gpu_values
+            if group_size > 1:
+                k_gpu = k_gpu.repeat_interleave(group_size, dim=1)
+                v_gpu = v_gpu.repeat_interleave(group_size, dim=1)
+
+            scores_gpu = torch.matmul(query, k_gpu.transpose(-2, -1)) * (head_dim ** -0.5)
+            gpu_max = scores_gpu.max(dim=-1, keepdim=True).values
+            exp_gpu = torch.exp(scores_gpu - gpu_max)
+            gpu_lse = exp_gpu.sum(dim=-1, keepdim=True)
+            gpu_out = torch.matmul(exp_gpu, v_gpu)  # unnormalized sum
+
+        # 2. CPU tier attention (offloaded tokens)
+        cpu_out: torch.Tensor | None = None
+        cpu_max: torch.Tensor | None = None
+        cpu_lse: torch.Tensor | None = None
+
+        if self.num_cpu_tokens > 0:
+            query_cpu = query.to(device="cpu")
+            if self.quantize_kv:
+                k_p, k_s, k_m = self.cpu_keys
+                v_p, v_s, v_m = self.cpu_values
+                orig_dtype = query.dtype
+                k_cpu = dequantize_4bit_group(k_p, k_s, k_m, orig_dtype, self.group_size)
+                v_cpu = dequantize_4bit_group(v_p, v_s, v_m, orig_dtype, self.group_size)
+            else:
+                k_cpu = self.cpu_keys
+                v_cpu = self.cpu_values
+
+            num_kv = k_cpu.shape[1]
+            group_size = num_q // num_kv
+            if group_size > 1:
+                k_cpu = k_cpu.repeat_interleave(group_size, dim=1)
+                v_cpu = v_cpu.repeat_interleave(group_size, dim=1)
+
+            scores_cpu = torch.matmul(query_cpu, k_cpu.transpose(-2, -1)) * (head_dim ** -0.5)
+            cpu_max_val = scores_cpu.max(dim=-1, keepdim=True).values
+            exp_cpu = torch.exp(scores_cpu - cpu_max_val)
+            cpu_lse_val = exp_cpu.sum(dim=-1, keepdim=True)
+            cpu_out_val = torch.matmul(exp_cpu, v_cpu)
+
+            cpu_max = cpu_max_val.to(device=query.device)
+            cpu_lse = cpu_lse_val.to(device=query.device)
+            cpu_out = cpu_out_val.to(device=query.device)
+
+        # 3. Merge tiers via online softmax
+        if gpu_out is not None and cpu_out is not None:
+            combined_max = torch.maximum(gpu_max, cpu_max)
+            alpha_gpu = torch.exp(gpu_max - combined_max)
+            alpha_cpu = torch.exp(cpu_max - combined_max)
+
+            lse_total = (gpu_lse * alpha_gpu) + (cpu_lse * alpha_cpu)
+            lse_total_clamped = lse_total.clamp(min=1e-5)
+            merged_out = (gpu_out * alpha_gpu + cpu_out * alpha_cpu) / lse_total_clamped
+            # Safety check against all -inf
+            merged_out = torch.nan_to_num(merged_out, nan=0.0)
+            return merged_out, transfer_bytes
+        elif gpu_out is not None:
+            lse_clamped = gpu_lse.clamp(min=1e-5)
+            return torch.nan_to_num(gpu_out / lse_clamped, nan=0.0), transfer_bytes
+        elif cpu_out is not None:
+            lse_clamped = cpu_lse.clamp(min=1e-5)
+            return torch.nan_to_num(cpu_out / lse_clamped, nan=0.0), transfer_bytes
+        else:
+            return torch.zeros_like(query), transfer_bytes
+
     def prune(self) -> None:
         """Explicitly offload excess tokens to CPU after chunked prefill."""
         self._offload_excess_to_cpu()

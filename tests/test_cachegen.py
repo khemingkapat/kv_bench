@@ -34,7 +34,7 @@ class TestCacheGenTechnique(unittest.TestCase):
         self.assertEqual(technique.anchor_group_size, 10)
         self.assertEqual(technique.shallow_bits, 8)
         self.assertEqual(technique.mid_bits, 4)
-        self.assertEqual(technique.deep_bits, 2)
+        self.assertEqual(technique.deep_bits, 4)
         self.assertEqual(technique.block_size, 16)
 
         mock_out = SimpleNamespace(prompt_tokens=2048, generated_tokens=128)

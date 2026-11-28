@@ -10,7 +10,12 @@ except ImportError:
     torch = None  # type: ignore[assignment]
 
 from transformers.cache_utils import Cache, DynamicLayer
-from src.techniques.qserve_kv4 import dequantize_kv_int4, quantize_kv_int4
+from src.techniques.qserve_kv4 import (
+    dequantize_kv_int4,
+    dequantize_kv_uint4,
+    quantize_kv_int4,
+    quantize_kv_uint4,
+)
 
 _ACTIVE_QSERVE_CACHE_REF: weakref.ReferenceType[QServeKVCache] | None = None
 
@@ -76,8 +81,10 @@ class QServeKVLayer(DynamicLayer):
         self.smooth_k: torch.Tensor | None = None
         self.k_packed_buf: torch.Tensor | None = None
         self.k_scales_buf: torch.Tensor | None = None
+        self.k_mins_buf: torch.Tensor | None = None
         self.v_packed_buf: torch.Tensor | None = None
         self.v_scales_buf: torch.Tensor | None = None
+        self.v_mins_buf: torch.Tensor | None = None
 
         super().__init__()
 
@@ -158,19 +165,31 @@ class QServeKVLayer(DynamicLayer):
             dtype=target_dtype,
             device=target_device,
         )
+        new_k_m = torch.zeros(
+            (batch_size, num_kv, new_capacity, num_groups, 1),
+            dtype=target_dtype,
+            device=target_device,
+        )
         new_v_p = torch.empty_like(new_k_p)
         new_v_s = torch.zeros_like(new_k_s)
+        new_v_m = torch.zeros_like(new_k_m)
 
         if self.total_tokens_seen > 0 and self.k_packed_buf is not None:
             new_k_p[:, :, : self.total_tokens_seen].copy_(self.k_packed_buf[:, :, : self.total_tokens_seen])
             new_k_s[:, :, : self.total_tokens_seen].copy_(self.k_scales_buf[:, :, : self.total_tokens_seen])
+            if self.k_mins_buf is not None:
+                new_k_m[:, :, : self.total_tokens_seen].copy_(self.k_mins_buf[:, :, : self.total_tokens_seen])
             new_v_p[:, :, : self.total_tokens_seen].copy_(self.v_packed_buf[:, :, : self.total_tokens_seen])
             new_v_s[:, :, : self.total_tokens_seen].copy_(self.v_scales_buf[:, :, : self.total_tokens_seen])
+            if self.v_mins_buf is not None:
+                new_v_m[:, :, : self.total_tokens_seen].copy_(self.v_mins_buf[:, :, : self.total_tokens_seen])
 
         self.k_packed_buf = new_k_p
         self.k_scales_buf = new_k_s
+        self.k_mins_buf = new_k_m
         self.v_packed_buf = new_v_p
         self.v_scales_buf = new_v_s
+        self.v_mins_buf = new_v_m
         self.capacity = new_capacity
 
     def _ensure_smooth_k(self, key_states: torch.Tensor) -> None:
@@ -187,12 +206,19 @@ class QServeKVLayer(DynamicLayer):
 
         batch, num_kv, _, head_dim = key_states.shape
         num_groups = head_dim // self.group_size
+        d_half = head_dim // 2
         # Compute per-channel peak magnitude relative to each quantization group's mean
         k_abs_max = key_states.float().abs().amax(dim=(0, 2), keepdim=True).clamp(min=1e-5)
-        k_grouped = k_abs_max.reshape(1, num_kv, 1, num_groups, self.group_size)
+        # RoPE pairing: pair channels (i, i + D/2) so rotation commutes with scaling
+        pair_max = torch.maximum(k_abs_max[..., :d_half], k_abs_max[..., d_half:])
+        k_abs_paired = torch.cat([pair_max, pair_max], dim=-1)
+
+        k_grouped = k_abs_paired.reshape(1, num_kv, 1, num_groups, self.group_size)
         group_mean = k_grouped.mean(dim=-1, keepdim=True).clamp(min=1e-5)
         smooth_ratio = (k_grouped / group_mean).clamp(min=1e-3, max=1e3)
-        self.smooth_k = smooth_ratio.pow(self.alpha).reshape(1, num_kv, 1, head_dim).to(key_states.dtype)
+        s_k = smooth_ratio.pow(self.alpha).reshape(1, num_kv, 1, head_dim)
+        s_half = torch.maximum(s_k[..., :d_half], s_k[..., d_half:])
+        self.smooth_k = torch.cat([s_half, s_half], dim=-1).to(key_states.dtype)
 
     def update(
         self,
@@ -201,7 +227,7 @@ class QServeKVLayer(DynamicLayer):
         *args: Any,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize incoming KV states with SmoothAttention + INT4 and reconstruct working tensors."""
+        """Quantize incoming KV states with SmoothAttention + UINT4 and reconstruct working tensors."""
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
 
@@ -223,19 +249,23 @@ class QServeKVLayer(DynamicLayer):
 
         k_p, k_s = quantize_kv_int4(k_smooth, group_size=self.group_size)
         v_p, v_s = quantize_kv_int4(value_states, group_size=self.group_size)
+        _, _, k_m = quantize_kv_uint4(k_smooth, group_size=self.group_size)
+        _, _, v_m = quantize_kv_uint4(value_states, group_size=self.group_size)
 
         curr = self.total_tokens_seen
         self._ensure_capacity(
             batch_size, num_kv, head_dim, key_states.device, key_states.dtype, curr + new_tokens
         )
 
-        assert self.k_packed_buf is not None and self.k_scales_buf is not None
-        assert self.v_packed_buf is not None and self.v_scales_buf is not None
+        assert self.k_packed_buf is not None and self.k_scales_buf is not None and self.k_mins_buf is not None
+        assert self.v_packed_buf is not None and self.v_scales_buf is not None and self.v_mins_buf is not None
 
         self.k_packed_buf[:, :, curr : curr + new_tokens].copy_(k_p)
         self.k_scales_buf[:, :, curr : curr + new_tokens].copy_(k_s)
+        self.k_mins_buf[:, :, curr : curr + new_tokens].copy_(k_m)
         self.v_packed_buf[:, :, curr : curr + new_tokens].copy_(v_p)
         self.v_scales_buf[:, :, curr : curr + new_tokens].copy_(v_s)
+        self.v_mins_buf[:, :, curr : curr + new_tokens].copy_(v_m)
 
         self.total_tokens_seen += new_tokens
 
@@ -270,8 +300,10 @@ class QServeKVLayer(DynamicLayer):
         self.smooth_k = None
         self.k_packed_buf = None
         self.k_scales_buf = None
+        self.k_mins_buf = None
         self.v_packed_buf = None
         self.v_scales_buf = None
+        self.v_mins_buf = None
         self.capacity = 0
         self._keys_fallback = None
         self._values_fallback = None

@@ -34,7 +34,7 @@ class TestFlexGenKVTechnique(unittest.TestCase):
         self.assertEqual(technique.block_size, 16)
         self.assertTrue(technique.quantize_kv)
         self.assertEqual(technique.group_size, 64)
-        self.assertFalse(technique.cpu_delegation)
+        self.assertTrue(technique.cpu_delegation)
         self.assertEqual(technique.swap_space_gb, 4)
         self.assertEqual(technique.kv_cache_dtype, "fp8")
 

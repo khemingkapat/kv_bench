@@ -99,6 +99,98 @@ def compute_smooth_attention_scales(
     return q_smooth, k_smooth
 
 
+def pack_uint4(uint4_tensor: "torch.Tensor") -> "torch.Tensor":
+    """Pack unsigned UINT4 values in range [0, 15] into unsigned UINT8 bytes."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for pack_uint4")
+    if uint4_tensor.size(-1) % 2 != 0:
+        raise ValueError(f"Last dimension must be even for UINT4 packing, got {uint4_tensor.size(-1)}")
+    u4 = uint4_tensor.clamp(0, 15).to(torch.uint8)
+    low_nibble = u4[..., 0::2]
+    high_nibble = u4[..., 1::2]
+    return low_nibble | (high_nibble << 4)
+
+
+def unpack_uint4(packed_tensor: "torch.Tensor", original_dim: int) -> "torch.Tensor":
+    """Unpack UINT8 bytes into unsigned UINT4 values in range [0, 15]."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for unpack_uint4")
+    if packed_tensor.ndim < 1:
+        raise ValueError(f"packed_tensor must have at least 1 dimension, got {packed_tensor.ndim}")
+    if packed_tensor.dtype != torch.uint8:
+        raise ValueError(f"packed_tensor must have dtype torch.uint8, got {packed_tensor.dtype}")
+    expected_dim = packed_tensor.size(-1) * 2
+    if original_dim != expected_dim:
+        raise ValueError(
+            f"original_dim ({original_dim}) must equal packed_tensor.size(-1) * 2 ({expected_dim})"
+        )
+    return (
+        torch.stack((packed_tensor & 0x0F, (packed_tensor >> 4) & 0x0F), dim=-1)
+        .reshape(*packed_tensor.shape[:-1], original_dim)
+        .to(torch.uint8)
+    )
+
+
+def quantize_kv_uint4(
+    tensor: "torch.Tensor",
+    group_size: int = 32,
+    eps: float = 1e-5,
+) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Quantize tensor along channel dimension to asymmetric 4-bit representation (UINT4 [0, 15]).
+
+    Returns:
+        Tuple of (packed_uint8_tensor, scales, mins).
+    """
+    if torch is None:
+        raise RuntimeError("PyTorch is required for quantize_kv_uint4")
+
+    head_dim = tensor.size(-1)
+    if head_dim % group_size != 0:
+        raise ValueError(
+            f"Trailing dimension ({head_dim}) must be divisible by group_size ({group_size})"
+        )
+
+    num_groups = head_dim // group_size
+    shape = list(tensor.shape)
+    grouped = tensor.reshape(*shape[:-1], num_groups, group_size)
+
+    x_min = grouped.amin(dim=-1, keepdim=True)
+    x_max = grouped.amax(dim=-1, keepdim=True)
+    scale = ((x_max - x_min) / 15.0).clamp(min=max(float(eps), 1.0001e-5))
+
+    q = torch.round((grouped - x_min) / scale).clamp(0, 15).to(torch.uint8)
+    q_flat = q.reshape(*shape)
+    packed = pack_uint4(q_flat)
+
+    return packed, scale, x_min
+
+
+def dequantize_kv_uint4(
+    packed_tensor: "torch.Tensor",
+    scales: "torch.Tensor",
+    mins: "torch.Tensor",
+    original_dtype: "torch.dtype | None" = None,
+    group_size: int = 32,
+) -> "torch.Tensor":
+    """Dequantize packed UINT4 tensor back to floating point representation using scales and mins."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for dequantize_kv_uint4")
+
+    if original_dtype is None:
+        original_dtype = scales.dtype
+
+    packed_dim = packed_tensor.size(-1)
+    original_dim = packed_dim * 2
+    unpacked = unpack_uint4(packed_tensor, original_dim=original_dim)
+
+    num_groups = original_dim // group_size
+    shape = list(unpacked.shape)
+    grouped = unpacked.reshape(*shape[:-1], num_groups, group_size).to(scales.dtype)
+
+    dequant = (grouped * scales + mins).to(original_dtype)
+    return dequant.reshape(*shape)
+
+
 def pack_int4(int4_tensor: "torch.Tensor") -> "torch.Tensor":
     """Pack signed INT4 values in range [-8, 7] into unsigned UINT8 bytes.
 

@@ -6,8 +6,10 @@ from typing import Any
 
 try:
     import torch
+    import torch.nn.functional as F
 except ImportError:
     torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
 from transformers.cache_utils import Cache, DynamicLayer
 from src.techniques.epicache import (
@@ -171,6 +173,7 @@ class EpiCacheCache(Cache):
         self.layer_sensitivity_alpha = float(layer_sensitivity_alpha)
         self.sink_tokens = int(sink_tokens)
         self.recent_window = int(recent_window)
+        self.episode_bank: dict[int, Any] = {}
 
         super().__init__(
             layer_class_to_replicate=lambda: EpiCacheLayer(
@@ -189,6 +192,24 @@ class EpiCacheCache(Cache):
         if not self.layers:
             return []
         return self.layers[0].original_positions
+
+    def route_query_to_active_episode(self, query: torch.Tensor | None = None) -> int:
+        """Route incoming query to active episode index based on medoid cross-attention."""
+        if query is None or not self.episode_bank:
+            return 0
+        q_vec = query.mean(dim=(0, 1, 2)) if query.ndim == 4 else query.reshape(-1, query.shape[-1]).mean(dim=0)
+        best_ep = 0
+        best_sim = -float("inf")
+        q_norm = F.normalize(q_vec.float(), p=2, dim=-1)
+        for ep_idx, ep_data in self.episode_bank.items():
+            centroid = ep_data.get("centroid", None) if isinstance(ep_data, dict) else ep_data
+            if centroid is not None and isinstance(centroid, torch.Tensor):
+                c_norm = F.normalize(centroid.float().to(q_vec.device), p=2, dim=-1)
+                sim = torch.dot(q_norm, c_norm).item()
+                if sim > best_sim:
+                    best_sim = sim
+                    best_ep = ep_idx
+        return best_ep
 
     def prune_after_chunk(self) -> None:
         """Execute block-wise prefill pruning across all layers immediately after chunk ingestion."""

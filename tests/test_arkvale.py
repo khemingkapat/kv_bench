@@ -37,7 +37,7 @@ class TestArkValeTechnique(unittest.TestCase):
     def test_defaults_and_custom_parameters(self):
         technique = get_technique("arkvale")
         self.assertEqual(technique.page_size, 16)
-        self.assertEqual(technique.active_pages_budget, 16)
+        self.assertEqual(technique.active_pages_budget, 128)
         self.assertEqual(technique.exempt_early_layers, 2)
         self.assertEqual(technique.block_size, 16)
 

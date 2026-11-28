@@ -51,6 +51,7 @@ class ArkValeLayer(DynamicLayer):
         self.page_size = int(page_size)
         self.active_pages_budget = int(active_pages_budget)
         self.exempt_early_layers = int(exempt_early_layers)
+        self.prefill_h2d_bounce_bytes: int = 0
 
         self.capacity: int = 0
         self.page_capacity: int = 0
@@ -479,6 +480,7 @@ class ArkValeLayer(DynamicLayer):
         return max(self.total_tokens_seen, 32768)
 
     def reset(self) -> None:
+        self.prefill_h2d_bounce_bytes = 0
         self.total_tokens_seen = 0
         self.active_positions = []
         self.slot_to_page.clear()
@@ -517,7 +519,7 @@ class ArkValeCache(Cache):
     def __init__(
         self,
         page_size: int = 16,
-        active_pages_budget: int = 16,
+        active_pages_budget: int = 128,
         exempt_early_layers: int = 2,
     ):
         self.page_size = int(page_size)

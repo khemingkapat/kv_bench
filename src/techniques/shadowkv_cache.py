@@ -306,6 +306,18 @@ class ShadowKVLayer(DynamicLayer):
         self.total_bytes_transferred_pcie: int = 0
         self.temporal_hits: int = 0
         self.temporal_misses: int = 0
+        self.prefill_h2d_bounce_bytes: int = 0
+
+        # Pinned host gather staging buffer
+        if torch is not None and torch.cuda.is_available():
+            try:
+                self._pinned_val_gather: torch.Tensor | None = torch.empty(
+                    (1, 1, self.topk_chunks * self.chunk_size, 64), dtype=torch.float32, pin_memory=True
+                )
+            except Exception:
+                self._pinned_val_gather = torch.empty(0)
+        else:
+            self._pinned_val_gather = torch.empty(0) if torch is not None else None
 
         # Lazy fallback CUDA copy stream if layer is used standalone without ShadowKVCache
         self._copy_stream: torch.cuda.Stream | None = None
@@ -556,10 +568,12 @@ class ShadowKVLayer(DynamicLayer):
         if gqa_group_size > 1:
             q_grouped = query.view(b, h_kv, gqa_group_size, q_len, d)
             attn_scores = torch.matmul(q_grouped, landmarks_t.unsqueeze(2)) / math.sqrt(d)
-            chunk_scores = attn_scores.amax(dim=(2, 3))  # [B, H_kv, num_chunks]
+            attn_probs = F.softmax(attn_scores, dim=-1)
+            chunk_scores = attn_probs.amax(dim=(2, 3))  # [B, H_kv, num_chunks]
         else:
             attn_scores = torch.matmul(query, landmarks_t) / math.sqrt(d)
-            chunk_scores = attn_scores.amax(dim=2)  # [B, H_kv, num_chunks]
+            attn_probs = F.softmax(attn_scores, dim=-1)
+            chunk_scores = attn_probs.amax(dim=2)  # [B, H_kv, num_chunks]
 
         # Center per KV head before cross-head max pooling so high-baseline heads don't starve others
         chunk_scores = chunk_scores - chunk_scores.amax(dim=-1, keepdim=True)
@@ -698,6 +712,7 @@ class ShadowKVLayer(DynamicLayer):
         self.total_tokens_seen = 0
         self.prefill_seq_len = 0
         self.head_dim = 0
+        self.prefill_h2d_bounce_bytes = 0
         self._device = None
         self._dtype = None
         if not self._theta_explicit:

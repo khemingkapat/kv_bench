@@ -97,6 +97,7 @@ class H2OLayer(DynamicLayer):
         self.recent_window_tokens = int(recent_window_tokens)
         self.cumulative_scores: torch.Tensor | None = None
         self._original_positions: torch.Tensor | None = None
+        self.per_head_positions: list[list[list[int]]] | None = None
         self.total_tokens_seen: int = 0
 
     @property
@@ -159,7 +160,39 @@ class H2OLayer(DynamicLayer):
         if self.is_initialized and self.keys is not None and self.values is not None:
             seq_len = self.keys.shape[-2]
             capacity = self.heavy_hitter_tokens + self.recent_window_tokens
-            if seq_len > capacity:
+            if seq_len <= capacity or seq_len <= 4:
+                return
+
+            batch, num_kv, _, d = self.keys.shape
+            device = self.keys.device
+            recent_start = seq_len - self.recent_window_tokens
+            k_hh = min(self.heavy_hitter_tokens, recent_start)
+
+            if self.cumulative_scores is not None and k_hh > 0 and recent_start > 0:
+                cand_scores = self.cumulative_scores[:, :, :recent_start]
+                topk_hh = torch.topk(cand_scores, k=k_hh, dim=-1).indices
+                recent_idx = (
+                    torch.arange(recent_start, seq_len, device=device, dtype=torch.long)
+                    .view(1, 1, -1)
+                    .expand(batch, num_kv, -1)
+                )
+                all_idx = torch.sort(torch.cat([topk_hh, recent_idx], dim=-1), dim=-1).values
+                self.per_head_positions = all_idx.tolist()
+
+                idx_exp = all_idx.unsqueeze(-1).expand(-1, -1, -1, d)
+                self.keys = torch.gather(self.keys, dim=2, index=idx_exp)
+                self.values = torch.gather(self.values, dim=2, index=idx_exp)
+                self.cumulative_scores = torch.gather(self.cumulative_scores, dim=2, index=all_idx)
+
+                # For 1D original positions, take the union or head 0 positions if tracked
+                if self._original_positions is not None and self._original_positions.numel() >= all_idx.shape[-1]:
+                    # Use head 0 indices for 1D original_positions
+                    h0_idx = all_idx[0, 0]
+                    if self._original_positions.numel() > h0_idx.max():
+                        self._original_positions = torch.index_select(
+                            self._original_positions, dim=0, index=h0_idx
+                        )
+            else:
                 idx_tensor = compute_h2o_retained_indices_gpu(
                     seq_len=seq_len,
                     cumulative_scores=self.cumulative_scores,
@@ -173,6 +206,9 @@ class H2OLayer(DynamicLayer):
                     retained_indices=idx_tensor,
                     seq_dim=-2,
                 )
+                self.per_head_positions = [
+                    [idx_tensor.tolist() for _ in range(num_kv)] for _ in range(batch)
+                ]
                 if self._original_positions is not None and self._original_positions.numel() >= idx_tensor.numel():
                     self._original_positions = torch.index_select(
                         self._original_positions, dim=0, index=idx_tensor
@@ -185,6 +221,7 @@ class H2OLayer(DynamicLayer):
     def reset(self) -> None:
         self.cumulative_scores = None
         self._original_positions = None
+        self.per_head_positions = None
         self.total_tokens_seen = 0
         super().reset()
 

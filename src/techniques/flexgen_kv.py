@@ -215,7 +215,7 @@ class FlexGenKVTechnique(Technique):
         block_size: int = 16,
         quantize_kv: bool = True,
         group_size: int = 64,
-        cpu_delegation: bool = False,
+        cpu_delegation: bool | None = None,
         swap_space_gb: int = 4,
         kv_cache_dtype: str = "fp8",
     ):
@@ -235,7 +235,7 @@ class FlexGenKVTechnique(Technique):
         self.block_size = int(block_size)
         self.quantize_kv = bool(quantize_kv)
         self.group_size = int(group_size)
-        self.cpu_delegation = bool(cpu_delegation)
+        self.cpu_delegation = True if cpu_delegation is None else bool(cpu_delegation)
         self.swap_space_gb = int(swap_space_gb)
         self.kv_cache_dtype = str(kv_cache_dtype)
 

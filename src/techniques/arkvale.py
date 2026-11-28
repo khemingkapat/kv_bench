@@ -261,7 +261,7 @@ class ArkValeTechnique(Technique):
     def __init__(
         self,
         page_size: int = 16,
-        active_pages_budget: int = 16,
+        active_pages_budget: int = 128,
         exempt_early_layers: int = 2,
         block_size: int = 16,
     ):

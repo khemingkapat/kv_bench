@@ -337,6 +337,25 @@ class InfiniGenLayer(DynamicLayer):
         self.gpu_values = v_fetched
         return k_fetched, v_fetched
 
+    def speculative_prefetch(self, query: torch.Tensor) -> list[int]:
+        """Speculatively score proxy keys and prefetch block indices ahead of attention execution."""
+        if self.proxy_k_buf is None or self.total_tokens_seen == 0:
+            return []
+        target_device = query.device
+        head_dim = query.shape[-1]
+        rot = self._ensure_rotation_matrix(head_dim, target_device, query.dtype)
+        q_rot = torch.matmul(query, rot)
+        q_proxy = q_rot[..., : self.d_proxy]
+        active_proxy = self.proxy_k_buf[:, :, : self.total_tokens_seen, :]
+        _, prefetched_blocks, _ = compute_speculative_block_mask(
+            query=q_proxy,
+            proxy_keys=active_proxy,
+            alpha=self.alpha_threshold,
+            block_size=self.block_size,
+            max_budget_ratio=self.max_budget_ratio,
+        )
+        return prefetched_blocks
+
     def update(
         self,
         key_states: torch.Tensor,
@@ -437,6 +456,7 @@ class InfiniGenCache(Cache):
         self.block_size = int(block_size)
         self.max_budget_ratio = float(max_budget_ratio)
         self.gpu_sink_tokens = int(gpu_sink_tokens)
+        self.hook_handles: list[Any] = []
 
         super().__init__(
             layer_class_to_replicate=lambda: InfiniGenLayer(
@@ -460,6 +480,39 @@ class InfiniGenCache(Cache):
     @property
     def total_omitted_blocks(self) -> int:
         return sum(getattr(layer, "total_omitted_blocks", 0) for layer in self.layers)
+
+    def install_speculative_hooks(self, model: Any) -> None:
+        """Register speculative rehearsal forward pre-hooks on model layers for layer-ahead prefetching."""
+        layers = getattr(model, "layers", [])
+        if len(layers) > 1:
+            for idx, layer_mod in enumerate(layers[1:], start=1):
+                def _make_pre_hook(target_layer_idx: int):
+                    def _speculative_pre_hook(module: Any, input: Any) -> None:
+                        if target_layer_idx < len(self.layers):
+                            cache_layer = self.layers[target_layer_idx]
+                            if getattr(cache_layer, "is_initialized", False) and cache_layer.total_tokens_seen > 0:
+                                x = input[0] if isinstance(input, tuple) else input
+                                if isinstance(x, torch.Tensor) and x.ndim >= 2:
+                                    q_spec = x[..., -1:, :]
+                                    if hasattr(cache_layer, "speculative_prefetch"):
+                                        cache_layer.speculative_prefetch(q_spec)
+                    return _speculative_pre_hook
+
+                handle = layer_mod.register_forward_pre_hook(_make_pre_hook(idx))
+                self.hook_handles.append(handle)
+
+    def reset(self) -> None:
+        """Cleanly unregister forward pre-hooks and reset layers."""
+        for handle in self.hook_handles:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+        self.hook_handles.clear()
+        for layer in self.layers:
+            if hasattr(layer, "reset"):
+                layer.reset()
+        super().reset()
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         if layer_idx >= len(self.layers):
