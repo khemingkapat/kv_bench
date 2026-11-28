@@ -2,7 +2,7 @@
 
 **Unit Name:** `wp3-paper-fidelity-all9`  
 **Target Branch:** `fix/wp3-paper-fidelity-all9` (base commit: `78ce018`)  
-**Status:** `spec-approved`  
+**Status:** `tests-locked`  
 **Ground-Truth Reference:** `/home/khemi/workspace/kv_co-op_hub/docs/literature_survey/techniques/*.md`
 
 ---
