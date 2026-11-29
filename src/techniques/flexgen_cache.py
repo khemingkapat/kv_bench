@@ -437,9 +437,10 @@ class FlexGenKVLayer(DynamicLayer):
         if self.cpu_keys is None:
             return self.gpu_keys, self.gpu_values
 
-        if self.cpu_delegation:
-            # Under CPU delegation, keep offloaded KV resident in CPU DRAM and return only active GPU tier.
-            # SDPA hook computes delegated decode attention without bulk PCIe streaming.
+        if self.cpu_delegation and new_tokens == 1:
+            # Under CPU delegation during decode (q_len == 1), keep offloaded KV resident in CPU DRAM
+            # and return only active GPU tier. The SDPA hook computes delegated decode attention
+            # without bulk PCIe streaming.
             return self.gpu_keys, self.gpu_values
 
         # If tokens exist on CPU:
