@@ -114,6 +114,18 @@ class EpiCacheLayer(DynamicLayer):
             self._original_positions = torch.cat([self._original_positions, new_pos], dim=0)
         self.total_tokens_seen += new_tokens
 
+        cache = get_active_epicache_cache()
+        if cache is not None and new_tokens > 1 and not cache.episode_bank:
+            num_episodes = 4
+            tokens_per_ep = max(1, new_tokens // num_episodes)
+            for ep in range(num_episodes):
+                ep_start = ep * tokens_per_ep
+                ep_end = (ep + 1) * tokens_per_ep if ep < num_episodes - 1 else new_tokens
+                if ep_end > ep_start:
+                    ep_k = key_states[:, :, ep_start:ep_end, :]
+                    centroid = ep_k.mean(dim=(0, 1, 2))
+                    cache.episode_bank[ep] = {"centroid": centroid, "tokens": ep_end - ep_start}
+
         if new_tokens == 1 and self.keys.shape[-2] > self.layer_budget:
             self.prune()
 

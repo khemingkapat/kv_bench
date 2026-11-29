@@ -404,12 +404,14 @@ def _install_pytorch_headq_hooks() -> None:
                     and key.shape[-2] == layer.total_tokens_seen
                     and key.device == layer.target_device
                 ):
-                    if getattr(layer, "_pending_chunk0_residual", None) is not None:
+                    if query.shape[-2] > 1 and layer.basis is None:
+                        layer.calibrate_from_prompt_queries(query)
+                    elif getattr(layer, "_pending_chunk0_residual", None) is not None:
                         layer.finalize_chunk0_from_queries(query)
-                        if layer.basis is not None:
-                            corrected_k = layer.keys
-                            if corrected_k is not None and corrected_k.shape == key.shape:
-                                key = corrected_k.to(dtype=query.dtype, device=query.device)
+                    if layer.basis is not None:
+                        corrected_k = layer.keys
+                        if corrected_k is not None and corrected_k.shape == key.shape:
+                            key = corrected_k.to(dtype=query.dtype, device=query.device)
 
         return orig_sdpa(module, query, key, value, *args, **kwargs)
 

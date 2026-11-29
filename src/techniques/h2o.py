@@ -629,6 +629,10 @@ class H2OTechnique(Technique):
             recent_window_tokens=self.recent_window_tokens,
         )
 
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_h2o_hooks()
+
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
         del llm
         total_seq_len = 0

@@ -575,8 +575,7 @@ class ShadowKVLayer(DynamicLayer):
             attn_probs = F.softmax(attn_scores, dim=-1)
             chunk_scores = attn_probs.amax(dim=2)  # [B, H_kv, num_chunks]
 
-        # Center per KV head before cross-head max pooling so high-baseline heads don't starve others
-        chunk_scores = chunk_scores - chunk_scores.amax(dim=-1, keepdim=True)
+        # Max pooling across heads:
         pooled_scores = chunk_scores.amax(dim=(0, 1))  # [num_chunks]
 
         # 2. Global top-k chunk selection across heads (masking already-resident anchor chunks)

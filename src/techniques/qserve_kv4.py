@@ -87,6 +87,12 @@ def compute_smooth_attention_scales(
     # Calculate optimal migration scale s: (num_kv_heads, head_dim)
     scale = (k_abs_max.pow(alpha) / q_abs_max_grouped.pow(1.0 - alpha)).clamp(min=1e-3, max=1e3)
 
+    # RoPE Channel Pairing: pair channel i with channel i + head_dim // 2 so scaling commutes with RoPE
+    if head_dim % 2 == 0:
+        d_half = head_dim // 2
+        scale_rope = torch.maximum(scale[:, :d_half], scale[:, d_half:])
+        scale = torch.cat([scale_rope, scale_rope], dim=-1)
+
     # Reshape scale for broadcasting with key: (1, num_kv_heads, 1, head_dim)
     s_k = scale.unsqueeze(0).unsqueeze(2)
 

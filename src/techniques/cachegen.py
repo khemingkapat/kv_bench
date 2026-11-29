@@ -274,6 +274,18 @@ class CacheGenTechnique(Technique):
             compressed_bytes = active_cache.total_compressed_bytes
         else:
             compressed_bytes = 0
+
+        # Shannon entropy calculation of delta symbols
+        shannon_entropy_bits = 0.0
+        if active_cache is not None and len(active_cache.layers) > 0:
+            deep_layer = active_cache.layers[-1]
+            if getattr(deep_layer, "k_delta_q_buf", None) is not None and deep_layer.total_tokens_seen > 0:
+                t = deep_layer.total_tokens_seen
+                q_vals = deep_layer.k_delta_q_buf[:, :, :t].float().reshape(-1)
+                unique, counts = torch.unique(q_vals, return_counts=True)
+                probs = counts.float() / q_vals.numel()
+                shannon_entropy_bits = float(-(probs * torch.log2(probs + 1e-12)).sum().item())
+
         return {
             "anchor_group_size": self.anchor_group_size,
             "shallow_bits": self.shallow_bits,
@@ -281,6 +293,7 @@ class CacheGenTechnique(Technique):
             "deep_bits": self.deep_bits,
             "block_size": self.block_size,
             "compressed_bitstream_bytes": compressed_bytes,
+            "shannon_entropy_bits": shannon_entropy_bits,
             "delta_encoding_active": True,
             "layer_tiered_quantization_active": True,
         }

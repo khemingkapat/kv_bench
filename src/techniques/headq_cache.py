@@ -61,7 +61,6 @@ class HeadQLayer(DynamicLayer):
         self.basis: torch.Tensor | None = None
         self.value_bitwidth_policy: str = "a2_weighted"
         self.value_precision_mask: torch.Tensor | None = None
-        self.v_high_prec_buf: torch.Tensor | None = None
         self.k_mean: torch.Tensor | None = None
         self.k_std: torch.Tensor | None = None
         self._pending_chunk0_residual: torch.Tensor | None = None
@@ -125,10 +124,6 @@ class HeadQLayer(DynamicLayer):
             original_dim=self.head_dim,
             dtype=self.target_dtype,
         )
-        if self.value_precision_mask is not None and self.v_high_prec_buf is not None:
-            mask = self.value_precision_mask[:t]
-            if mask.any():
-                v_dequant[:, :, mask, :] = self.v_high_prec_buf[:, :, mask, :]
         return v_dequant
 
     @values.setter
@@ -187,7 +182,6 @@ class HeadQLayer(DynamicLayer):
         new_zs = torch.empty((batch_size, num_kv, new_capacity, 1), dtype=target_dtype, device=target_device)
         new_vp = torch.empty((batch_size, num_kv, new_capacity, head_dim // 2), dtype=torch.uint8, device=target_device)
         new_vs = torch.empty((batch_size, num_kv, new_capacity, 1), dtype=target_dtype, device=target_device)
-        new_vh = torch.empty((batch_size, num_kv, new_capacity, head_dim), dtype=target_dtype, device=target_device)
 
         if self.total_tokens_seen > 0 and self.k_packed_buf is not None:
             t = self.total_tokens_seen
@@ -197,8 +191,6 @@ class HeadQLayer(DynamicLayer):
             new_zs[:, :, :t].copy_(self.z_scales_buf[:, :, :t])
             new_vp[:, :, :t].copy_(self.v_packed_buf[:, :, :t])
             new_vs[:, :, :t].copy_(self.v_scales_buf[:, :, :t])
-            if self.v_high_prec_buf is not None:
-                new_vh[:, :, :t].copy_(self.v_high_prec_buf[:, :, :t])
 
         self.k_packed_buf = new_kp
         self.k_scales_buf = new_ks
@@ -206,7 +198,6 @@ class HeadQLayer(DynamicLayer):
         self.z_scales_buf = new_zs
         self.v_packed_buf = new_vp
         self.v_scales_buf = new_vs
-        self.v_high_prec_buf = new_vh
         self.capacity = new_capacity
 
     def calibrate_from_prompt_queries(self, query_states: torch.Tensor) -> None:
@@ -319,8 +310,6 @@ class HeadQLayer(DynamicLayer):
         self.k_scales_buf[:, :, curr : curr + new_tokens].copy_(k_scales.to(key_states.dtype))
         self.v_packed_buf[:, :, curr : curr + new_tokens].copy_(v_packed)
         self.v_scales_buf[:, :, curr : curr + new_tokens].copy_(v_scales.to(value_states.dtype))
-        if self.v_high_prec_buf is not None:
-            self.v_high_prec_buf[:, :, curr : curr + new_tokens].copy_(value_states)
 
         if curr == 0 and self.basis is None:
             self._pending_chunk0_residual = k_residual
@@ -397,7 +386,6 @@ class HeadQLayer(DynamicLayer):
         self.z_scales_buf = None
         self.v_packed_buf = None
         self.v_scales_buf = None
-        self.v_high_prec_buf = None
         self.value_precision_mask = None
         self.capacity = 0
         self._keys_fallback = None

@@ -317,6 +317,10 @@ class ArkValeTechnique(Technique):
             getattr(cache, "total_recalled_pages", 0)
         )
 
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_arkvale_hooks()
+
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
         del llm, workload_output
         from src.techniques.arkvale_cache import get_active_arkvale_cache

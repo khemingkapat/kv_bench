@@ -52,6 +52,7 @@ def compute_speculative_block_mask(
     alpha: float = 4.0,
     block_size: int = 16,
     max_budget_ratio: float = 0.35,
+    head_dim: int | None = None,
 ) -> tuple[torch.Tensor, list[int], float]:
     """Calculate speculative attention scores against proxy keys and determine prefetched block indices.
 
@@ -61,6 +62,7 @@ def compute_speculative_block_mask(
         alpha: Softmax exponential drop threshold (default 4.0).
         block_size: Paged block token count (default 16).
         max_budget_ratio: Safety cap for maximum prefetched block ratio (default 35%).
+        head_dim: Original head dimension for scaling (default None uses head_dim or d_proxy).
 
     Returns:
         token_mask: Boolean tensor [B, N_kv, S] of selected tokens.
@@ -76,9 +78,10 @@ def compute_speculative_block_mask(
     group_size = max(1, num_q // num_kv)
 
     # Compute speculative attention dot-products
+    scale_dim = head_dim if head_dim is not None else d_proxy
     q_grouped = query.view(batch, num_kv, group_size, 1, d_proxy)
     k_exp = proxy_keys.unsqueeze(2)  # [batch, num_kv, 1, seq_len, d_proxy]
-    raw_scores = (q_grouped.float() * k_exp.float()).sum(dim=-1) * (d_proxy ** -0.5)
+    raw_scores = (q_grouped.float() * k_exp.float()).sum(dim=-1) * (scale_dim ** -0.5)
 
     # GQA Pooling: Max-pool across grouped query heads to determine shared KV demand
     scores_kv = raw_scores.max(dim=2).values.squeeze(-2)  # [batch, num_kv, seq_len]
@@ -311,6 +314,7 @@ class InfiniGenLayer(DynamicLayer):
             alpha=self.alpha_threshold,
             block_size=self.block_size,
             max_budget_ratio=self.max_budget_ratio,
+            head_dim=query_states.shape[-1],
         )
 
         total_blocks = math.ceil(self.total_tokens_seen / self.block_size)
@@ -353,6 +357,7 @@ class InfiniGenLayer(DynamicLayer):
             alpha=self.alpha_threshold,
             block_size=self.block_size,
             max_budget_ratio=self.max_budget_ratio,
+            head_dim=query_states.shape[-1],
         )
         return prefetched_blocks
 
@@ -420,6 +425,9 @@ class InfiniGenLayer(DynamicLayer):
 
     def get_max_length(self) -> int:
         return self.total_tokens_seen + 8192
+
+    def prune(self) -> None:
+        pass
 
     def reset(self) -> None:
         self.total_tokens_seen = 0

@@ -466,6 +466,10 @@ class ShadowKVTechnique(Technique):
         self._accum_hits = getattr(self, "_accum_hits", 0) + int(getattr(cache, "temporal_hits", 0))
         self._accum_misses = getattr(self, "_accum_misses", 0) + int(getattr(cache, "temporal_misses", 0))
 
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_shadowkv_hooks()
+
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
         del llm
         total_seq_len = 0

@@ -196,6 +196,64 @@ def _install_vllm_flexgen_hooks() -> None:
     _VLLM_HOOKS_INSTALLED = True
 
 
+def _install_pytorch_flexgen_hooks() -> None:
+    """Install attention wrapper into transformers ALL_ATTENTION_FUNCTIONS for FlexGen."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from src.techniques.flexgen_cache import get_active_flexgen_cache
+    except ImportError:
+        return
+
+    current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+    if current is None:
+        return
+    if getattr(current, "_is_flexgen_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
+
+    _ORIG_SDPA = current
+
+    def flexgen_sdpa_attention_forward(module, query, key, value, attention_mask=None, *args, **kwargs):
+        cache = get_active_flexgen_cache()
+        if cache is not None and getattr(cache, "is_flexgen", False):
+            layer_idx = getattr(module, "layer_idx", None)
+            if layer_idx is not None and 0 <= layer_idx < len(cache.layers):
+                layer = cache.layers[layer_idx]
+                if (
+                    getattr(layer, "cpu_delegation", False)
+                    and getattr(layer, "num_cpu_tokens", 0) > 0
+                    and query.shape[-2] == 1
+                ):
+                    attn_out, xfer_bytes = layer.compute_delegated_decode_attention(query)
+                    layer.total_bytes_transferred_pcie += xfer_bytes
+                    attn_out = attn_out.transpose(1, 2).contiguous()
+                    return attn_out, None
+
+        return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
+
+    flexgen_sdpa_attention_forward._is_flexgen_sdpa_wrapper = True  # type: ignore[attr-defined]
+    ALL_ATTENTION_FUNCTIONS.register("sdpa", flexgen_sdpa_attention_forward)
+    _PYTORCH_HOOKS_INSTALLED = True
+
+
+def _uninstall_pytorch_flexgen_hooks() -> None:
+    """Restore original sdpa attention forward in transformers ALL_ATTENTION_FUNCTIONS."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if not _PYTORCH_HOOKS_INSTALLED or _ORIG_SDPA is None:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(current, "_is_flexgen_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        _PYTORCH_HOOKS_INSTALLED = False
+        _ORIG_SDPA = None
+    except ImportError:
+        pass
+
+
 
 @register("flexgen_kv")
 class FlexGenKVTechnique(Technique):
@@ -275,6 +333,11 @@ class FlexGenKVTechnique(Technique):
             }
         )
         _install_vllm_flexgen_hooks()
+        _install_pytorch_flexgen_hooks()
+
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_flexgen_hooks()
 
     def engine_kwargs(self, context_length: int, max_tokens: int) -> dict[str, Any]:
         """Return engine kwargs configuring swap space and KV cache quantization."""
