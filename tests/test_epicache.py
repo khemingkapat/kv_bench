@@ -156,14 +156,15 @@ class TestEpiCacheTechnique(unittest.TestCase):
 
         cache.update(k_chunk, v_chunk, layer_idx=0)
         cache.prune_after_chunk()
-        self.assertEqual(cache.get_seq_length(0), 16)
+        expected_budget = cache.layers[0].layer_budget
+        self.assertEqual(cache.get_seq_length(0), min(32, expected_budget))
         self.assertIn(0, cache.original_positions)
 
-        # Decode 1 token beyond budget -> automatically re-prunes to budget 16
+        # Decode 1 token beyond budget -> automatically re-prunes to layer_budget
         k_dec = torch.randn(batch, heads, 1, dim, dtype=torch.bfloat16)
         v_dec = torch.randn(batch, heads, 1, dim, dtype=torch.bfloat16)
         out_k, _ = cache.update(k_dec, v_dec, layer_idx=0)
-        self.assertEqual(out_k.shape[-2], 16)
+        self.assertEqual(out_k.shape[-2], expected_budget)
 
     def test_epicache_factory_diagnostic_and_pytorch_runner(self):
         technique = get_technique("epicache", episode_budget_tokens=16)
@@ -187,7 +188,8 @@ class TestEpiCacheTechnique(unittest.TestCase):
             baseline_correct=True,
             bits_per_scalar=16.0,
         )
-        self.assertAlmostEqual(diag.overall_retention_ratio, 16 / 40, places=3)
+        expected_ret = min(40, cache.layers[0].layer_budget)
+        self.assertAlmostEqual(diag.overall_retention_ratio, expected_ret / 40, places=3)
 
         runner = PyTorchRunner(
             model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",
@@ -211,36 +213,42 @@ class TestEpiCacheTechnique(unittest.TestCase):
             num_key_value_heads=2,
             head_dim=32,
         )
-        for dtype in (torch.float32, torch.bfloat16):
-            model = Qwen3ForCausalLM(cfg).to(dtype=dtype).eval()
-            cache = EpiCacheCache(
-                total_layers=6, episode_budget_tokens=128, layer_sensitivity_alpha=2.0
-            )
-            with torch.no_grad():
-                model(
-                    input_ids=torch.randint(0, 256, (1, 128)),
-                    position_ids=torch.arange(0, 128).unsqueeze(0),
-                    past_key_values=cache,
-                    use_cache=True,
+        technique = get_technique("epicache", episode_budget_tokens=128)
+        technique.setup()
+        try:
+            for dtype in (torch.float32, torch.bfloat16):
+                model = Qwen3ForCausalLM(cfg).to(dtype=dtype).eval()
+                cache = EpiCacheCache(
+                    total_layers=6, episode_budget_tokens=128, layer_sensitivity_alpha=2.0
                 )
-                cache.prune_after_chunk()
-                out2 = model(
-                    input_ids=torch.randint(0, 256, (1, 96)),
-                    position_ids=torch.arange(128, 224).unsqueeze(0),
-                    past_key_values=cache,
-                    use_cache=True,
-                )
-                cache.prune_after_chunk()
-                next_tok = out2.logits[:, -1:, :].argmax(dim=-1)
-                out3 = model(
-                    input_ids=next_tok,
-                    position_ids=torch.tensor([[224]]),
-                    past_key_values=cache,
-                    use_cache=True,
-                )
-            self.assertEqual(cache.get_seq_length(0), 128)
-            self.assertEqual(len(cache.original_positions), 128)
-            self.assertEqual(out3.logits.shape, (1, 1, 256))
+                with torch.no_grad():
+                    model(
+                        input_ids=torch.randint(0, 256, (1, 128)),
+                        position_ids=torch.arange(0, 128).unsqueeze(0),
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    cache.prune_after_chunk()
+                    out2 = model(
+                        input_ids=torch.randint(0, 256, (1, 96)),
+                        position_ids=torch.arange(128, 224).unsqueeze(0),
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    cache.prune_after_chunk()
+                    next_tok = out2.logits[:, -1:, :].argmax(dim=-1)
+                    out3 = model(
+                        input_ids=next_tok,
+                        position_ids=torch.tensor([[224]]),
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                expected_l0 = min(225, cache.layers[0].layer_budget)
+                self.assertEqual(cache.get_seq_length(0), expected_l0)
+                self.assertEqual(len(cache.original_positions), expected_l0)
+                self.assertEqual(out3.logits.shape, (1, 1, 256))
+        finally:
+            technique.teardown()
 
     def test_adversarial_l2_norm_sink_and_recent_pinning_prefill_and_decode(self):
         batch, heads, dim = 1, 2, 16
@@ -277,7 +285,7 @@ class TestEpiCacheTechnique(unittest.TestCase):
 
         # EpiCacheCache prefill + decode with adversarial L2 norms
         cache = EpiCacheCache(
-            total_layers=2,
+            total_layers=1,
             episode_budget_tokens=budget,
             sink_tokens=sink_tokens,
             recent_window=recent_window,
@@ -343,7 +351,7 @@ class TestEpiCacheTechnique(unittest.TestCase):
 
     def test_gpu_original_positions_zero_sync_and_reset(self):
         layer = EpiCacheLayer(
-            layer_idx=0, total_layers=2, episode_budget_tokens=8, sink_tokens=2, recent_window=2
+            layer_idx=0, total_layers=1, episode_budget_tokens=8, sink_tokens=2, recent_window=2
         )
         k1 = torch.randn(1, 2, 6, 16, dtype=torch.float32)
         v1 = torch.randn(1, 2, 6, 16, dtype=torch.float32)

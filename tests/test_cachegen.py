@@ -150,7 +150,7 @@ class TestCacheGenTechnique(unittest.TestCase):
             bits_per_scalar=8.0,
         )
         self.assertEqual(diag.overall_retention_ratio, 1.0)
-        self.assertEqual(diag.overall_effective_bitwidth, 6.39)
+        self.assertEqual(diag.overall_effective_bitwidth, 6.4)
 
         runner = PyTorchRunner(
             model_name_or_path="Qwen/Qwen3-4B-Instruct-2507",

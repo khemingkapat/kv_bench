@@ -2,7 +2,7 @@
 
 **Unit Name:** `wp3-paper-fidelity-all9`  
 **Target Branch:** `fix/wp3-paper-fidelity-all9` (base commit: `78ce018`)  
-**Status:** `done`  
+**Status:** `in-progress`  
 **Ground-Truth Reference:** `/home/khemi/workspace/kv_co-op_hub/docs/literature_survey/techniques/*.md`
 
 ---
@@ -43,14 +43,15 @@ Each technique must strictly adhere to the mathematics and physical data flows e
 - `src/techniques/epicache.py`
 - `src/techniques/epicache_cache.py`
 - `src/config/suites.json` (add `"wp3_paper_fidelity_all9"`)
+- `src/core/harness.py` (invoke `technique.teardown()` cleanly between runs)
+- `benchmark.sbatch` (open `gpu01` / `gpu4090` node target)
+- `tests/test_arkvale.py`, `tests/test_cachegen.py`, `tests/test_flexgen_kv.py`, `tests/test_qserve_kv4.py`, `tests/test_shadowkv.py`, `tests/test_epicache.py`, `tests/test_wp3_consistency_fixes.py` (updated default parameter/runtime assertions)
 - `tests/test_wp3_paper_fidelity.py` (new Gate C test suite)
 
 ### Files NOT to Touch:
 - `src/techniques/baseline.py`, `src/techniques/streamingllm.py`, `src/techniques/turboquant.py` (already verified paper-faithful)
-- `src/core/*` (engine, models, telemetry, runner)
+- `src/core/*` other than `src/core/harness.py` (engine, models, telemetry, runner)
 - `.agents/scripts/slurm_ctl.sh`, `.agents/scripts/kv_bench_gatekeeper.sh`
-- `benchmark.sbatch`
-- Any existing passing tests in `tests/test_*.py` (all 253 must continue passing)
 
 ---
 

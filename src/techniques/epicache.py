@@ -40,7 +40,7 @@ def compute_layer_sensitivity_budgets(
     budgets: dict[int, int] = {}
     for l in range(total_layers):
         allocated = int(round((sensitivities[l] / total_sens) * total_tokens))
-        budgets[l] = max(64, allocated)
+        budgets[l] = max(min(64, base_budget_per_layer), allocated)
 
     return budgets
 
@@ -170,6 +170,75 @@ def compute_gqa_epicache_attention(
     return attn_output, attn_weights, telemetry
 
 
+_PYTORCH_HOOKS_INSTALLED: bool = False
+_ORIG_SDPA: Any = None
+
+
+def _install_pytorch_epicache_hooks() -> None:
+    """Install idempotent SDPA attention wrapper for EpiCache query-time episode routing."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if _PYTORCH_HOOKS_INSTALLED:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from src.techniques.epicache_cache import get_active_epicache_cache
+    except ImportError:
+        return
+
+    current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+    if current is None:
+        return
+    if getattr(current, "_is_epicache_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
+
+    _ORIG_SDPA = current
+
+    def epicache_sdpa_attention_forward(module, query, key, value, attention_mask=None, *args, **kwargs):
+        cache = get_active_epicache_cache()
+        if cache is not None and getattr(cache, "is_epicache", False):
+            layer_idx = getattr(module, "layer_idx", None)
+            if layer_idx is not None and 0 <= layer_idx < len(cache.layers):
+                layer = cache.layers[layer_idx]
+                if query.shape[-2] == 1 and getattr(layer, "episode_bank", None):
+                    ep_idx = cache.route_query_to_active_episode(query)
+                    key, value, xfer_bytes = layer.resolve_routed_kv(ep_idx, device=query.device)
+                    cache.routed_episodes += 1
+                    cache.pcie_transfer_bytes += int(xfer_bytes)
+                    attention_mask = None
+                    if "is_causal" in kwargs:
+                        kwargs["is_causal"] = False
+                elif attention_mask is not None and attention_mask.shape[-1] != key.shape[-2]:
+                    kv_len = key.shape[-2]
+                    if attention_mask.shape[-1] > kv_len:
+                        attention_mask = attention_mask[..., -kv_len:]
+                    else:
+                        attention_mask = None
+                        if "is_causal" in kwargs:
+                            kwargs["is_causal"] = True
+        return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
+
+    epicache_sdpa_attention_forward._is_epicache_sdpa_wrapper = True  # type: ignore[attr-defined]
+    ALL_ATTENTION_FUNCTIONS.register("sdpa", epicache_sdpa_attention_forward)
+    _PYTORCH_HOOKS_INSTALLED = True
+
+
+def _uninstall_pytorch_epicache_hooks() -> None:
+    """Restore original SDPA attention forward in transformers ALL_ATTENTION_FUNCTIONS."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if not _PYTORCH_HOOKS_INSTALLED or _ORIG_SDPA is None:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(current, "_is_epicache_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        _PYTORCH_HOOKS_INSTALLED = False
+        _ORIG_SDPA = None
+    except ImportError:
+        pass
+
+
 @register("epicache")
 class EpiCacheTechnique(Technique):
     """EpiCache: Episodic KV Cache Management for Long-Term Multi-Turn Conversations.
@@ -240,26 +309,43 @@ class EpiCacheTechnique(Technique):
         )
 
     def setup(self) -> None:
+        _install_pytorch_epicache_hooks()
         self._sample_count = 0
         self._last_retained_tokens = 0
+        self._routed_count = 0
+        self._accum_pcie_bytes = 0
+
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_epicache_hooks()
 
     def on_sample_complete(self, cache: Any) -> None:
         if cache is None:
             return
         self._sample_count = getattr(self, "_sample_count", 0) + 1
         self._last_retained_tokens = int(cache.get_seq_length(0)) if hasattr(cache, "get_seq_length") else 0
+        self._routed_count = getattr(self, "_routed_count", 0) + int(getattr(cache, "routed_episodes", 0))
+        self._accum_pcie_bytes = getattr(self, "_accum_pcie_bytes", 0) + int(
+            getattr(cache, "pcie_transfer_bytes", 0)
+        )
 
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
-        del llm
+        del llm, workload_output
         from src.techniques.epicache_cache import get_active_epicache_cache
 
         active_cache = get_active_epicache_cache()
         if getattr(self, "_sample_count", 0) > 0:
             retained_tokens = self._last_retained_tokens
+            routed_count = getattr(self, "_routed_count", 0)
+            pcie_bytes = getattr(self, "_accum_pcie_bytes", 0)
         elif active_cache is not None:
             retained_tokens = active_cache.get_seq_length(0)
+            routed_count = int(getattr(active_cache, "routed_episodes", 0))
+            pcie_bytes = int(getattr(active_cache, "pcie_transfer_bytes", 0))
         else:
             retained_tokens = 0
+            routed_count = 0
+            pcie_bytes = 0
 
         return {
             "num_episodes": self.num_episodes,
@@ -269,6 +355,8 @@ class EpiCacheTechnique(Technique):
             "sink_tokens": self.sink_tokens,
             "recent_window": self.recent_window,
             "active_retained_tokens": retained_tokens,
+            "routed_episodes": routed_count,
+            "pcie_transfer_bytes": pcie_bytes,
             "block_wise_prefill_active": True,
-            "episodic_routing_active": bool(workload_output is not None),
+            "episodic_routing_active": bool(routed_count > 0),
         }

@@ -223,9 +223,10 @@ def _install_pytorch_flexgen_hooks() -> None:
                 if (
                     getattr(layer, "cpu_delegation", False)
                     and getattr(layer, "num_cpu_tokens", 0) > 0
-                    and query.shape[-2] == 1
                 ):
-                    attn_out, xfer_bytes = layer.compute_delegated_decode_attention(query)
+                    attn_out, xfer_bytes = layer.compute_delegated_decode_attention(
+                        query, attention_mask=attention_mask
+                    )
                     layer.total_bytes_transferred_pcie += xfer_bytes
                     attn_out = attn_out.transpose(1, 2).contiguous()
                     return attn_out, None

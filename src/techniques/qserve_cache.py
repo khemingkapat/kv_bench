@@ -11,9 +11,7 @@ except ImportError:
 
 from transformers.cache_utils import Cache, DynamicLayer
 from src.techniques.qserve_kv4 import (
-    dequantize_kv_int4,
     dequantize_kv_uint4,
-    quantize_kv_int4,
     quantize_kv_uint4,
 )
 
@@ -102,11 +100,12 @@ class QServeKVLayer(DynamicLayer):
     def keys(self) -> torch.Tensor | None:
         if not self.is_initialized or self.total_tokens_seen == 0:
             return self._keys_fallback
-        assert self.k_packed_buf is not None and self.k_scales_buf is not None
+        assert self.k_packed_buf is not None and self.k_scales_buf is not None and self.k_mins_buf is not None
         p_view = self.k_packed_buf[:, :, : self.total_tokens_seen, :]
         s_view = self.k_scales_buf[:, :, : self.total_tokens_seen, :, :]
-        recon = dequantize_kv_int4(
-            p_view, s_view, original_dtype=self.target_dtype, group_size=self.group_size
+        m_view = self.k_mins_buf[:, :, : self.total_tokens_seen, :, :]
+        recon = dequantize_kv_uint4(
+            p_view, s_view, m_view, original_dtype=self.target_dtype, group_size=self.group_size
         )
         if self.smooth_k is not None and self.alpha != 0.0:
             recon.mul_(self.smooth_k.to(recon.dtype))
@@ -120,11 +119,12 @@ class QServeKVLayer(DynamicLayer):
     def values(self) -> torch.Tensor | None:
         if not self.is_initialized or self.total_tokens_seen == 0:
             return self._values_fallback
-        assert self.v_packed_buf is not None and self.v_scales_buf is not None
+        assert self.v_packed_buf is not None and self.v_scales_buf is not None and self.v_mins_buf is not None
         p_view = self.v_packed_buf[:, :, : self.total_tokens_seen, :]
         s_view = self.v_scales_buf[:, :, : self.total_tokens_seen, :, :]
-        return dequantize_kv_int4(
-            p_view, s_view, original_dtype=self.target_dtype, group_size=self.group_size
+        m_view = self.v_mins_buf[:, :, : self.total_tokens_seen, :, :]
+        return dequantize_kv_uint4(
+            p_view, s_view, m_view, original_dtype=self.target_dtype, group_size=self.group_size
         )
 
     @values.setter
@@ -247,10 +247,8 @@ class QServeKVLayer(DynamicLayer):
         else:
             k_smooth = (key_states / self.smooth_k).to(key_states.dtype)
 
-        k_p, k_s = quantize_kv_int4(k_smooth, group_size=self.group_size)
-        v_p, v_s = quantize_kv_int4(value_states, group_size=self.group_size)
-        _, _, k_m = quantize_kv_uint4(k_smooth, group_size=self.group_size)
-        _, _, v_m = quantize_kv_uint4(value_states, group_size=self.group_size)
+        k_p, k_s, k_m = quantize_kv_uint4(k_smooth, group_size=self.group_size)
+        v_p, v_s, v_m = quantize_kv_uint4(value_states, group_size=self.group_size)
 
         curr = self.total_tokens_seen
         self._ensure_capacity(
@@ -274,20 +272,57 @@ class QServeKVLayer(DynamicLayer):
         assert recon_k is not None and recon_v is not None
         return recon_k, recon_v
 
+    def calibrate_smooth_with_query(self, query: torch.Tensor, key_recon: torch.Tensor) -> None:
+        """Calibrate SmoothAttention scales using post-RoPE query channel maxima and RoPE pairing."""
+        if getattr(self, "_q_calibrated", False) or self.alpha == 0.0 or self.total_tokens_seen == 0:
+            self._q_calibrated = True
+            return
+        num_q_heads = query.shape[1]
+        num_kv_heads = key_recon.shape[1]
+        head_dim = query.shape[-1]
+        if num_q_heads % num_kv_heads != 0:
+            self._q_calibrated = True
+            return
+        group_size = num_q_heads // num_kv_heads
+        k_abs_max = key_recon.float().abs().amax(dim=(0, 2)).clamp(min=1e-5)
+        q_abs_max = query.float().abs().amax(dim=(0, 2)).clamp(min=1e-5)
+        q_abs_max_grouped = q_abs_max.reshape(num_kv_heads, group_size, head_dim).mean(dim=1)
+        scale = (k_abs_max.pow(self.alpha) / q_abs_max_grouped.pow(1.0 - self.alpha)).clamp(min=1e-3, max=1e3)
+        if head_dim % 2 == 0:
+            d_half = head_dim // 2
+            scale_rope = torch.maximum(scale[:, :d_half], scale[:, d_half:])
+            scale = torch.cat([scale_rope, scale_rope], dim=-1)
+        self.smooth_k = scale.unsqueeze(0).unsqueeze(2).to(key_recon.dtype)
+        k_smooth = (key_recon / self.smooth_k).to(key_recon.dtype)
+        k_p, k_s, k_m = quantize_kv_uint4(k_smooth, group_size=self.group_size)
+        t = self.total_tokens_seen
+        assert self.k_packed_buf is not None and self.k_scales_buf is not None and self.k_mins_buf is not None
+        self.k_packed_buf[:, :, :t].copy_(k_p)
+        self.k_scales_buf[:, :, :t].copy_(k_s)
+        self.k_mins_buf[:, :, :t].copy_(k_m)
+        self._q_calibrated = True
+
     @property
     def quantized_bytes(self) -> int:
         if self.total_tokens_seen == 0 or self.k_packed_buf is None:
             return 0
         kp = self.k_packed_buf[:, :, : self.total_tokens_seen]
         ks = self.k_scales_buf[:, :, : self.total_tokens_seen]
+        km = self.k_mins_buf[:, :, : self.total_tokens_seen] if self.k_mins_buf is not None else None
         vp = self.v_packed_buf[:, :, : self.total_tokens_seen]
         vs = self.v_scales_buf[:, :, : self.total_tokens_seen]
-        return (
+        vm = self.v_mins_buf[:, :, : self.total_tokens_seen] if self.v_mins_buf is not None else None
+        total = (
             kp.nelement() * kp.element_size()
             + ks.nelement() * ks.element_size()
             + vp.nelement() * vp.element_size()
             + vs.nelement() * vs.element_size()
         )
+        if km is not None:
+            total += km.nelement() * km.element_size()
+        if vm is not None:
+            total += vm.nelement() * vm.element_size()
+        return total
 
     def get_seq_length(self) -> int:
         return self.total_tokens_seen
@@ -298,6 +333,7 @@ class QServeKVLayer(DynamicLayer):
     def reset(self) -> None:
         self.total_tokens_seen = 0
         self.smooth_k = None
+        self._q_calibrated = False
         self.k_packed_buf = None
         self.k_scales_buf = None
         self.k_mins_buf = None

@@ -268,7 +268,11 @@ class TestShadowKVMathAndCache(unittest.TestCase):
         self.assertEqual(layer.cached_sparse_keys.shape[1], h_kv)
         self.assertEqual(layer.cached_sparse_keys.shape[3], d)
 
-        expected_k = keys_post[:, :, layer.cached_sparse_pos, :]
+        expected_k = torch.gather(
+            keys_post,
+            dim=2,
+            index=layer.cached_sparse_pos.unsqueeze(-1).expand(-1, -1, -1, d),
+        )
         cos_sim = F.cosine_similarity(expected_k, layer.cached_sparse_keys, dim=-1)
         self.assertTrue((cos_sim > 0.99).all())
 
@@ -461,10 +465,10 @@ class TestShadowKVMathAndCache(unittest.TestCase):
 
         self.assertIsNone(layer.dense_keys)
         self.assertIsNone(layer.dense_values)
-        self.assertIsNotNone(layer._cpu_k_buf)
+        self.assertIsNotNone(layer._gpu_prefill_k)
         self.assertIsNotNone(layer._cpu_v_buf)
-        self.assertEqual(layer._cpu_k_buf.device.type, "cpu")
         self.assertEqual(layer._cpu_v_buf.device.type, "cpu")
+        self.assertEqual(layer.prefill_h2d_bounce_bytes, 0)
         self.assertTrue(torch.equal(out_k0, k0))
         self.assertTrue(torch.equal(out_v0, v0))
 
@@ -473,12 +477,13 @@ class TestShadowKVMathAndCache(unittest.TestCase):
         out_k1, out_v1 = cache.update(k1, v1, layer_idx=0)
         self.assertIsNone(layer.dense_keys)
         self.assertIsNone(layer.dense_values)
+        self.assertEqual(layer.prefill_h2d_bounce_bytes, 0)
         self.assertTrue(torch.equal(out_k1, torch.cat([k0, k1], dim=2)))
         self.assertTrue(torch.equal(out_v1, torch.cat([v0, v1], dim=2)))
 
         layer.prune()
         self.assertTrue(layer.is_offloaded)
-        self.assertIsNone(layer._cpu_k_buf)
+        self.assertIsNone(layer._gpu_prefill_k)
         self.assertIsNotNone(layer.cpu_values)
         self.assertEqual(layer.cpu_values.device.type, "cpu")
         self.assertEqual(layer.cpu_values.shape[2], 96)
@@ -547,12 +552,12 @@ class TestShadowKVMathAndCache(unittest.TestCase):
             q = layer.landmarks[:, :, target_c : target_c + 1, :].repeat(1, h_q // h_kv, 1, 1) * 10.0
             layer.resolve_sparse_kv(q)
 
-            self.assertLessEqual(len(layer.cached_topk_indices), 4)
+            self.assertLessEqual(len(layer.cached_topk_indices), 4 * h_kv)
             if layer.cached_sparse_keys is not None:
                 self.assertLessEqual(layer.cached_sparse_keys.shape[2], 32)
                 self.assertEqual(layer.cached_sparse_values.shape[2], layer.cached_sparse_keys.shape[2])
-                self.assertEqual(layer.cached_sparse_pos.shape[0], layer.cached_sparse_keys.shape[2])
-                sparse_set = set(layer.cached_sparse_pos.tolist())
+                self.assertEqual(layer.cached_sparse_pos.shape[-1], layer.cached_sparse_keys.shape[2])
+                sparse_set = set(layer.cached_sparse_pos[0, 0].tolist())
                 self.assertTrue(anchor_set.isdisjoint(sparse_set))
 
         # Verify cache-level hit/miss properties match layer sums
@@ -565,5 +570,5 @@ class TestShadowKVMathAndCache(unittest.TestCase):
             # Build query strongly favoring only chunk c (and suppress others)
             q = layer.landmarks[:, :, c : c + 1, :].repeat(1, h_q // h_kv, 1, 1) * 20.0
             layer.resolve_sparse_kv(q)
-        self.assertLessEqual(len(layer.cached_topk_indices), 4)
+        self.assertLessEqual(len(layer.cached_topk_indices), 4 * h_kv)
         self.assertIn(c4, layer.cached_topk_indices)

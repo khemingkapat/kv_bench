@@ -68,11 +68,17 @@ class ArkValeLayer(DynamicLayer):
         self.gpu_k_buf: torch.Tensor | None = None
         self.gpu_v_buf: torch.Tensor | None = None
 
-        # Resident GPU page slots for deep layers: [active_pages_budget, B, H_kv, page_size, D]
+        # Resident GPU page slots for deep layers: [B, H_kv, active_pages_budget, page_size, D]
         self.gpu_slot_k: torch.Tensor | None = None
         self.gpu_slot_v: torch.Tensor | None = None
         self.slot_to_page: dict[int, int] = {}
         self.page_to_slot: dict[int, int] = {}
+        self._head_page_to_slot: dict[tuple[int, int], dict[int, int]] = {}
+        self._head_slot_to_page: dict[tuple[int, int], dict[int, int]] = {}
+
+        # Transient GPU prefill/under-budget buffer (freed on entering sparse decode)
+        self._gpu_prefill_k: torch.Tensor | None = None
+        self._gpu_prefill_v: torch.Tensor | None = None
 
         # Pre-allocated GPU AABB page digests: [B, H_kv, max_pages, D]
         self.gpu_b_min: torch.Tensor | None = None
@@ -91,6 +97,11 @@ class ArkValeLayer(DynamicLayer):
             if self.total_tokens_seen == 0:
                 return set()
             return set(range(math.ceil(self.total_tokens_seen / self.page_size)))
+        if self._head_page_to_slot:
+            out: set[int] = set()
+            for m in self._head_page_to_slot.values():
+                out.update(m.keys())
+            return out
         return set(self.page_to_slot.keys())
 
     @property
@@ -333,13 +344,17 @@ class ArkValeLayer(DynamicLayer):
         if new_tokens > 1:
             self.page_to_slot.clear()
             self.slot_to_page.clear()
+            self._head_page_to_slot.clear()
+            self._head_slot_to_page.clear()
         else:
             tail_page = curr // self.page_size
-            if tail_page in self.page_to_slot and self.gpu_slot_k is not None and self.gpu_slot_v is not None:
-                slot = self.page_to_slot[tail_page]
+            if self.gpu_slot_k is not None and self.gpu_slot_v is not None:
                 offset = curr % self.page_size
-                self.gpu_slot_k[slot, :, :, offset : offset + 1, :].copy_(key_states)
-                self.gpu_slot_v[slot, :, :, offset : offset + 1, :].copy_(value_states)
+                for (bi, hi), p2s in self._head_page_to_slot.items():
+                    if tail_page in p2s:
+                        slot = p2s[tail_page]
+                        self.gpu_slot_k[bi, hi, slot, offset : offset + 1, :].copy_(key_states[bi : bi + 1, hi : hi + 1, :, :].squeeze(0).squeeze(0))
+                        self.gpu_slot_v[bi, hi, slot, offset : offset + 1, :].copy_(value_states[bi : bi + 1, hi : hi + 1, :, :].squeeze(0).squeeze(0))
 
         self.total_tokens_seen = new_total
         self._update_incremental_digests(key_states, curr, new_total)
@@ -347,30 +362,51 @@ class ArkValeLayer(DynamicLayer):
 
         total_pages = math.ceil(new_total / self.page_size)
         if new_tokens == 1 and total_pages > self.active_pages_budget:
+            # Seed initial active slots from GPU prefill buffer on first sparse decode step
+            if self._gpu_prefill_k is not None and self._gpu_prefill_v is not None:
+                if self.gpu_slot_k is None or self.gpu_slot_v is None:
+                    self.gpu_slot_k = torch.empty(
+                        (batch_size, num_kv, self.active_pages_budget, self.page_size, head_dim),
+                        dtype=key_states.dtype,
+                        device=key_states.device,
+                    )
+                    self.gpu_slot_v = torch.empty_like(self.gpu_slot_k)
+                seed_pages = sorted({0, total_pages - 1})
+                for bi in range(batch_size):
+                    for hi in range(num_kv):
+                        p2s = self._head_page_to_slot.setdefault((bi, hi), {})
+                        s2p = self._head_slot_to_page.setdefault((bi, hi), {})
+                        for slot_idx, p in enumerate(seed_pages):
+                            if slot_idx >= self.active_pages_budget:
+                                break
+                            s_tok = p * self.page_size
+                            e_tok = min(curr, (p + 1) * self.page_size)
+                            if e_tok > s_tok:
+                                valid_len = e_tok - s_tok
+                                self.gpu_slot_k[bi, hi, slot_idx, :valid_len, :].copy_(
+                                    self._gpu_prefill_k[bi, hi, s_tok:e_tok, :]
+                                )
+                                self.gpu_slot_v[bi, hi, slot_idx, :valid_len, :].copy_(
+                                    self._gpu_prefill_v[bi, hi, s_tok:e_tok, :]
+                                )
+                                p2s[p] = slot_idx
+                                s2p[slot_idx] = p
+                self._gpu_prefill_k = None
+                self._gpu_prefill_v = None
             # Deferred to SDPA hook via resolve_active_kv(query)
             return key_states, value_states
 
-        if curr == 0:
-            return key_states, value_states
-
-        # Single-layer prefill/under-budget materialization (contiguous HtoD before permute)
-        prev_k_gpu = self.cpu_k_buf[:curr].to(key_states.device, non_blocking=True).permute(1, 2, 0, 3)
-        prev_v_gpu = self.cpu_v_buf[:curr].to(value_states.device, non_blocking=True).permute(1, 2, 0, 3)
-        k_out = torch.empty(
-            (batch_size, num_kv, new_total, head_dim), dtype=key_states.dtype, device=key_states.device
-        )
-        v_out = torch.empty_like(k_out)
-        k_out[:, :, :curr].copy_(prev_k_gpu)
-        v_out[:, :, :curr].copy_(prev_v_gpu)
-        k_out[:, :, curr:new_total].copy_(key_states)
-        v_out[:, :, curr:new_total].copy_(value_states)
-        self.total_bytes_transferred_pcie += (
-            2 * batch_size * num_kv * curr * head_dim * key_states.element_size()
-        )
-        return k_out, v_out
+        # Prefill or under-budget decode: keep on GPU directly (zero H2D bounce!)
+        if self._gpu_prefill_k is None:
+            self._gpu_prefill_k = key_states
+            self._gpu_prefill_v = value_states
+        else:
+            self._gpu_prefill_k = torch.cat([self._gpu_prefill_k, key_states], dim=-2)
+            self._gpu_prefill_v = torch.cat([self._gpu_prefill_v, value_states], dim=-2)
+        return self._gpu_prefill_k, self._gpu_prefill_v
 
     def resolve_active_kv(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score AABB digests with post-RoPE query, fetch delta pages into GPU slots, and return active KV."""
+        """Score AABB digests per KV head, fetch delta pages into GPU slots, and return active KV."""
         from src.techniques.arkvale import score_page_digests_gqa
 
         assert self.cpu_k_buf is not None and self.cpu_v_buf is not None
@@ -381,97 +417,127 @@ class ArkValeLayer(DynamicLayer):
         target_device = query.device
         target_dtype = self.target_dtype or query.dtype
 
+        if total_pages <= self.active_pages_budget and self._gpu_prefill_k is not None and self._gpu_prefill_v is not None:
+            self.active_positions = list(range(total_tokens))
+            return self._gpu_prefill_k[:, :, :total_tokens], self._gpu_prefill_v[:, :, :total_tokens]
+
         if self.active_pages_budget == 1:
-            selected_pages = {total_pages - 1}
+            per_head_selected = [
+                [{total_pages - 1} for _ in range(num_kv)] for _ in range(batch_size)
+            ]
         elif total_pages <= self.active_pages_budget:
-            selected_pages = set(range(total_pages))
+            all_p = set(range(total_pages))
+            per_head_selected = [[set(all_p) for _ in range(num_kv)] for _ in range(batch_size)]
         else:
             assert self.gpu_b_min is not None and self.gpu_b_max is not None
             b_min = self.gpu_b_min[:, :, :total_pages, :]
             b_max = self.gpu_b_max[:, :, :total_pages, :]
-            kv_scores = score_page_digests_gqa(query, b_min, b_max)
-            agg_scores = kv_scores.amax(dim=1).mean(dim=0)
+            kv_scores = score_page_digests_gqa(query, b_min, b_max)  # [B, H_kv, total_pages]
 
             k_budget = max(0, min(self.active_pages_budget, total_pages) - 2)
+            per_head_selected = []
             if k_budget > 0 and total_pages > 2:
-                masked_scores = agg_scores.clone()
-                masked_scores[0] = float("-inf")
-                masked_scores[total_pages - 1] = float("-inf")
-                _, top_pages = torch.topk(masked_scores, k=min(k_budget, total_pages - 2))
-                selected_pages = set(top_pages.tolist()) | {0, total_pages - 1}
+                masked_scores = kv_scores.clone()
+                masked_scores[:, :, 0] = float("-inf")
+                masked_scores[:, :, total_pages - 1] = float("-inf")
+                top_pages = torch.topk(masked_scores, k=min(k_budget, total_pages - 2), dim=-1).indices  # [B, H_kv, k_budget]
+                top_list = top_pages.tolist()
+                for bi in range(batch_size):
+                    h_list: list[set[int]] = []
+                    for hi in range(num_kv):
+                        h_list.append(set(top_list[bi][hi]) | {0, total_pages - 1})
+                    per_head_selected.append(h_list)
             else:
-                selected_pages = {0, total_pages - 1}
+                for _ in range(batch_size):
+                    per_head_selected.append([{0, total_pages - 1} for _ in range(num_kv)])
 
-        if self.gpu_slot_k is None or self.gpu_slot_v is None:
+        if (
+            self.gpu_slot_k is None
+            or self.gpu_slot_v is None
+            or self.gpu_slot_k.shape[0] != batch_size
+            or self.gpu_slot_k.shape[1] != num_kv
+        ):
             self.gpu_slot_k = torch.empty(
-                (self.active_pages_budget, batch_size, num_kv, self.page_size, head_dim),
+                (batch_size, num_kv, self.active_pages_budget, self.page_size, head_dim),
                 dtype=target_dtype,
                 device=target_device,
             )
             self.gpu_slot_v = torch.empty_like(self.gpu_slot_k)
-
-        current_resident = set(self.page_to_slot.keys())
-        evict_pages = current_resident - selected_pages
-        delta_pages = sorted(selected_pages - current_resident)
-
-        for p in evict_pages:
-            slot = self.page_to_slot.pop(p)
-            self.slot_to_page.pop(slot, None)
-
-        used_slots = set(self.slot_to_page.keys())
-        available_slots = [s for s in range(self.active_pages_budget) if s not in used_slots]
+            self._head_page_to_slot.clear()
+            self._head_slot_to_page.clear()
 
         use_cuda_stream = query.is_cuda and torch.cuda.is_available()
         if use_cuda_stream and self.copy_stream is None:
             self.copy_stream = torch.cuda.Stream(device=target_device)
 
         elem_size = self.gpu_slot_k.element_size()
-        if delta_pages:
+        delta_tasks: list[tuple[int, int, int, int]] = []  # (bi, hi, page_id, slot)
+        for bi in range(batch_size):
+            for hi in range(num_kv):
+                sel = per_head_selected[bi][hi]
+                p2s = self._head_page_to_slot.setdefault((bi, hi), {})
+                s2p = self._head_slot_to_page.setdefault((bi, hi), {})
+                current_resident = set(p2s.keys())
+                evict_pages = current_resident - sel
+                delta_pages = sorted(sel - current_resident)
+                for p in evict_pages:
+                    slot = p2s.pop(p)
+                    s2p.pop(slot, None)
+                used_slots = set(s2p.keys())
+                available_slots = [s for s in range(self.active_pages_budget) if s not in used_slots]
+                for p in delta_pages:
+                    slot = available_slots.pop(0)
+                    p2s[p] = slot
+                    s2p[slot] = p
+                    delta_tasks.append((bi, hi, p, slot))
+
+        if delta_tasks:
             if use_cuda_stream:
                 assert self.copy_stream is not None
                 compute_stream = torch.cuda.current_stream(device=target_device)
                 self.copy_stream.wait_stream(compute_stream)
-            stream_ctx = (
-                torch.cuda.stream(self.copy_stream)
-                if use_cuda_stream
-                else _null_context()
-            )
+            stream_ctx = torch.cuda.stream(self.copy_stream) if use_cuda_stream else _null_context()
             with stream_ctx:
-                for p in delta_pages:
-                    slot = available_slots.pop(0)
-                    self.page_to_slot[p] = slot
-                    self.slot_to_page[slot] = p
+                for bi, hi, p, slot in delta_tasks:
                     s_tok = p * self.page_size
                     e_tok = min(total_tokens, (p + 1) * self.page_size)
                     valid_len = e_tok - s_tok
-
-                    k_gpu = self.cpu_k_buf[s_tok:e_tok].to(target_device, non_blocking=True).permute(1, 2, 0, 3)
-                    v_gpu = self.cpu_v_buf[s_tok:e_tok].to(target_device, non_blocking=True).permute(1, 2, 0, 3)
-                    self.gpu_slot_k[slot, :, :, :valid_len, :].copy_(k_gpu)
-                    self.gpu_slot_v[slot, :, :, :valid_len, :].copy_(v_gpu)
-
-                    self.total_recalled_pages += 1
-                    self.total_bytes_transferred_pcie += (
-                        2 * batch_size * num_kv * valid_len * head_dim * elem_size
-                    )
-
+                    k_gpu = self.cpu_k_buf[s_tok:e_tok, bi, hi, :].to(target_device, non_blocking=True)
+                    v_gpu = self.cpu_v_buf[s_tok:e_tok, bi, hi, :].to(target_device, non_blocking=True)
+                    self.gpu_slot_k[bi, hi, slot, :valid_len, :].copy_(k_gpu)
+                    self.gpu_slot_v[bi, hi, slot, :valid_len, :].copy_(v_gpu)
+                    self.total_bytes_transferred_pcie += 2 * valid_len * head_dim * elem_size
+                self.total_recalled_pages += len({p for _, _, p, _ in delta_tasks})
             if use_cuda_stream:
                 torch.cuda.current_stream(device=target_device).wait_stream(self.copy_stream)
 
-        k_chunks: list[torch.Tensor] = []
-        v_chunks: list[torch.Tensor] = []
+        head_k_list: list[torch.Tensor] = []
+        head_v_list: list[torch.Tensor] = []
         active_positions: list[int] = []
-        for p in sorted(selected_pages):
-            slot = self.page_to_slot[p]
-            s_tok = p * self.page_size
-            e_tok = min(total_tokens, (p + 1) * self.page_size)
-            valid_len = e_tok - s_tok
-            k_chunks.append(self.gpu_slot_k[slot, :, :, :valid_len, :])
-            v_chunks.append(self.gpu_slot_v[slot, :, :, :valid_len, :])
-            active_positions.extend(range(s_tok, e_tok))
+        for bi in range(batch_size):
+            bh_k: list[torch.Tensor] = []
+            bh_v: list[torch.Tensor] = []
+            for hi in range(num_kv):
+                sel_sorted = sorted(per_head_selected[bi][hi])
+                p2s = self._head_page_to_slot[(bi, hi)]
+                k_chunks: list[torch.Tensor] = []
+                v_chunks: list[torch.Tensor] = []
+                for p in sel_sorted:
+                    slot = p2s[p]
+                    s_tok = p * self.page_size
+                    e_tok = min(total_tokens, (p + 1) * self.page_size)
+                    valid_len = e_tok - s_tok
+                    k_chunks.append(self.gpu_slot_k[bi, hi, slot, :valid_len, :])
+                    v_chunks.append(self.gpu_slot_v[bi, hi, slot, :valid_len, :])
+                    if bi == 0 and hi == 0:
+                        active_positions.extend(range(s_tok, e_tok))
+                bh_k.append(torch.cat(k_chunks, dim=0))
+                bh_v.append(torch.cat(v_chunks, dim=0))
+            head_k_list.append(torch.stack(bh_k, dim=0))
+            head_v_list.append(torch.stack(bh_v, dim=0))
 
         self.active_positions = active_positions
-        return torch.cat(k_chunks, dim=-2), torch.cat(v_chunks, dim=-2)
+        return torch.stack(head_k_list, dim=0), torch.stack(head_v_list, dim=0)
 
     def get_seq_length(self) -> int:
         return self.total_tokens_seen
@@ -485,6 +551,10 @@ class ArkValeLayer(DynamicLayer):
         self.active_positions = []
         self.slot_to_page.clear()
         self.page_to_slot.clear()
+        self._head_page_to_slot.clear()
+        self._head_slot_to_page.clear()
+        self._gpu_prefill_k = None
+        self._gpu_prefill_v = None
         self.cpu_k_buf = None
         self.cpu_v_buf = None
         self.gpu_k_buf = None

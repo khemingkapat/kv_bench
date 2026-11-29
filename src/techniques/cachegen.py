@@ -254,37 +254,63 @@ class CacheGenTechnique(Technique):
     def setup(self) -> None:
         self._sample_count = 0
         self._accum_compressed_bytes = 0
+        self._accum_entropy_bits = 0.0
+        self._accum_arithmetic_bytes = 0
 
     def on_sample_complete(self, cache: Any) -> None:
         if cache is None:
             return
         self._sample_count = getattr(self, "_sample_count", 0) + 1
-        self._accum_compressed_bytes = getattr(self, "_accum_compressed_bytes", 0) + int(
-            getattr(cache, "total_compressed_bytes", 0)
-        )
+        sample_compressed = int(getattr(cache, "total_compressed_bytes", 0))
+        self._accum_compressed_bytes = getattr(self, "_accum_compressed_bytes", 0) + sample_compressed
+
+        sample_entropy = 0.0
+        sample_arith_bytes = 0
+        layers = getattr(cache, "layers", [])
+        if torch is not None and len(layers) > 0:
+            deep_layer = layers[-1]
+            t = getattr(deep_layer, "total_tokens_seen", 0)
+            dq = getattr(deep_layer, "k_delta_q_buf", None)
+            if dq is not None and t > 0:
+                q_vals = dq[:, :, :t].float().reshape(-1)
+                _, counts = torch.unique(q_vals, return_counts=True)
+                probs = counts.float() / q_vals.numel()
+                sample_entropy = float(-(probs * torch.log2(probs + 1e-12)).sum().item())
+                deep_bits = max(1, int(getattr(deep_layer, "effective_bits", self.deep_bits)))
+                # Analytical arithmetic-coded bitstream size from Shannon entropy
+                sample_arith_bytes = int(round(sample_compressed * (sample_entropy / float(deep_bits))))
+
+        self._accum_entropy_bits = getattr(self, "_accum_entropy_bits", 0.0) + sample_entropy
+        self._accum_arithmetic_bytes = getattr(self, "_accum_arithmetic_bytes", 0) + sample_arith_bytes
 
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
         del llm, workload_output
         from src.techniques.cachegen_cache import get_active_cachegen_cache
 
         active_cache = get_active_cachegen_cache()
-        if getattr(self, "_sample_count", 0) > 0:
+        sample_count = getattr(self, "_sample_count", 0)
+        if sample_count > 0:
             compressed_bytes = self._accum_compressed_bytes
+            shannon_entropy_bits = self._accum_entropy_bits / float(sample_count)
+            arithmetic_coded_bytes = self._accum_arithmetic_bytes
         elif active_cache is not None:
             compressed_bytes = active_cache.total_compressed_bytes
+            shannon_entropy_bits = 0.0
+            arithmetic_coded_bytes = 0
+            if torch is not None and len(active_cache.layers) > 0:
+                deep_layer = active_cache.layers[-1]
+                if getattr(deep_layer, "k_delta_q_buf", None) is not None and deep_layer.total_tokens_seen > 0:
+                    t = deep_layer.total_tokens_seen
+                    q_vals = deep_layer.k_delta_q_buf[:, :, :t].float().reshape(-1)
+                    _, counts = torch.unique(q_vals, return_counts=True)
+                    probs = counts.float() / q_vals.numel()
+                    shannon_entropy_bits = float(-(probs * torch.log2(probs + 1e-12)).sum().item())
+                    deep_bits = max(1, int(getattr(deep_layer, "effective_bits", self.deep_bits)))
+                    arithmetic_coded_bytes = int(round(compressed_bytes * (shannon_entropy_bits / float(deep_bits))))
         else:
             compressed_bytes = 0
-
-        # Shannon entropy calculation of delta symbols
-        shannon_entropy_bits = 0.0
-        if active_cache is not None and len(active_cache.layers) > 0:
-            deep_layer = active_cache.layers[-1]
-            if getattr(deep_layer, "k_delta_q_buf", None) is not None and deep_layer.total_tokens_seen > 0:
-                t = deep_layer.total_tokens_seen
-                q_vals = deep_layer.k_delta_q_buf[:, :, :t].float().reshape(-1)
-                unique, counts = torch.unique(q_vals, return_counts=True)
-                probs = counts.float() / q_vals.numel()
-                shannon_entropy_bits = float(-(probs * torch.log2(probs + 1e-12)).sum().item())
+            shannon_entropy_bits = 0.0
+            arithmetic_coded_bytes = 0
 
         return {
             "anchor_group_size": self.anchor_group_size,
@@ -293,6 +319,7 @@ class CacheGenTechnique(Technique):
             "deep_bits": self.deep_bits,
             "block_size": self.block_size,
             "compressed_bitstream_bytes": compressed_bytes,
+            "arithmetic_coded_bytes": arithmetic_coded_bytes,
             "shannon_entropy_bits": shannon_entropy_bits,
             "delta_encoding_active": True,
             "layer_tiered_quantization_active": True,

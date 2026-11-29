@@ -284,6 +284,9 @@ def _install_pytorch_shadowkv_hooks() -> None:
     orig_sdpa = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
     if orig_sdpa is None:
         return
+    if getattr(orig_sdpa, "_is_shadowkv_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
 
     _ORIG_SDPA = orig_sdpa
 
@@ -309,6 +312,7 @@ def _install_pytorch_shadowkv_hooks() -> None:
 
         return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
 
+    shadowkv_sdpa_attention_forward._is_shadowkv_sdpa_wrapper = True  # type: ignore[attr-defined]
     ALL_ATTENTION_FUNCTIONS.register("sdpa", shadowkv_sdpa_attention_forward)
     _PYTORCH_HOOKS_INSTALLED = True
 
@@ -321,7 +325,9 @@ def _uninstall_pytorch_shadowkv_hooks() -> None:
     try:
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-        ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        cur_sdpa = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(cur_sdpa, "_is_shadowkv_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
         _PYTORCH_HOOKS_INSTALLED = False
         _ORIG_SDPA = None
     except ImportError:

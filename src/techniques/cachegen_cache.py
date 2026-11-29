@@ -102,7 +102,7 @@ class CacheGenLayer(DynamicLayer):
         if bits == 2:
             d_min = deltas.amin(dim=-1, keepdim=True)
             d_max = deltas.amax(dim=-1, keepdim=True)
-            scale = ((d_max - d_min) / 3.0).clamp(min=1e-6)
+            scale = ((d_max - d_min) / 3.0).clamp(min=1e-5)
             q = torch.round((deltas - d_min) / scale).clamp(0, 3).to(torch.int16)
             u = q.to(torch.uint8).reshape(*deltas.shape[:-1], -1, 4)
             packed = u[..., 0] | (u[..., 1] << 2) | (u[..., 2] << 4) | (u[..., 3] << 6)
@@ -110,7 +110,7 @@ class CacheGenLayer(DynamicLayer):
 
         max_val = (1 << (bits - 1)) - 1
         min_val = -(1 << (bits - 1))
-        scale = deltas.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / float(max_val)
+        scale = deltas.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / float(max_val)
         q = torch.round(deltas / scale).clamp(min_val, max_val)
 
         if self.pack_bits == 4:
@@ -392,8 +392,10 @@ class CacheGenCache(Cache):
 
     @property
     def effective_bits_per_scalar(self) -> float:
-        """Physical bits per KV scalar (layer-tiered deltas + FP16 anchors + scales)."""
-        return 6.392
+        """Physical bits per KV scalar derived from layer-tiered deltas and FP16 anchors."""
+        avg_delta_bits = (self.shallow_bits + self.mid_bits + self.deep_bits) / 3.0
+        g = max(1, self.anchor_group_size)
+        return (16.0 + (g - 1) * avg_delta_bits) / float(g)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         if layer_idx >= len(self.layers):

@@ -134,7 +134,7 @@ class FlexGenKVLayer(DynamicLayer):
         cpu_cache_tokens: int = 32768,
         quantize_kv: bool = True,
         group_size: int = 64,
-        cpu_delegation: bool = False,
+        cpu_delegation: bool = True,
     ):
         # GPU-resident tier (active working memory)
         self.gpu_keys: torch.Tensor | None = None
@@ -437,10 +437,9 @@ class FlexGenKVLayer(DynamicLayer):
         if self.cpu_keys is None:
             return self.gpu_keys, self.gpu_values
 
-        if self.cpu_delegation and new_tokens == 1:
-            # Under CPU delegation during decode (q_len == 1), keep offloaded KV resident in CPU DRAM
-            # and return only active GPU tier. The SDPA hook computes delegated decode attention
-            # without bulk PCIe streaming.
+        if self.cpu_delegation and self.num_cpu_tokens > 0:
+            # Under CPU delegation (both decode and multi-chunk prefill), keep offloaded KV
+            # resident in CPU DRAM and return only active GPU tier.
             return self.gpu_keys, self.gpu_values
 
         # If tokens exist on CPU:
@@ -470,17 +469,19 @@ class FlexGenKVLayer(DynamicLayer):
         return full_k, full_v
 
     def compute_delegated_decode_attention(
-        self, query: torch.Tensor
+        self, query: torch.Tensor, attention_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, int]:
-        """Compute delegated decode attention across CPU offloaded tier and GPU active tier.
+        """Compute delegated attention across CPU offloaded tier and GPU active tier in FP32.
 
-        During decode (q_len == 1), only the query tensor is sent over PCIe to CPU Host RAM.
-        Attention is computed independently on CPU and GPU, then merged via online softmax.
+        Handles both decode (q_len == 1) and multi-chunk prefill (q_len > 1).
+        Offloaded CPU tokens strictly precede all current chunk queries, so CPU attention
+        is unmasked while GPU attention applies causal / provided attention_mask.
         Returns:
             (attn_out, transfer_bytes)
         """
         transfer_bytes = query.nelement() * query.element_size()
         batch, num_q, q_len, head_dim = query.shape
+        q_f32 = query.float()
 
         # 1. GPU tier attention (active tokens)
         gpu_out: torch.Tensor | None = None
@@ -489,18 +490,31 @@ class FlexGenKVLayer(DynamicLayer):
 
         if self.gpu_keys is not None and self.gpu_keys.shape[-2] > 0:
             num_kv = self.gpu_keys.shape[1]
+            num_gpu_tokens = self.gpu_keys.shape[-2]
             group_size = num_q // num_kv
-            k_gpu = self.gpu_keys
-            v_gpu = self.gpu_values
+            k_gpu = self.gpu_keys.float()
+            v_gpu = self.gpu_values.float()
             if group_size > 1:
                 k_gpu = k_gpu.repeat_interleave(group_size, dim=1)
                 v_gpu = v_gpu.repeat_interleave(group_size, dim=1)
 
-            scores_gpu = torch.matmul(query, k_gpu.transpose(-2, -1)) * (head_dim ** -0.5)
+            scores_gpu = torch.matmul(q_f32, k_gpu.transpose(-2, -1)) * (head_dim ** -0.5)
+            if attention_mask is not None:
+                mask_gpu = attention_mask[..., -num_gpu_tokens:]
+                if mask_gpu.dtype == torch.bool:
+                    scores_gpu = scores_gpu.masked_fill(~mask_gpu, float("-inf"))
+                else:
+                    scores_gpu = scores_gpu + mask_gpu.float()
+            elif q_len > 1:
+                past_gpu = max(0, num_gpu_tokens - q_len)
+                q_idx = torch.arange(q_len, device=query.device).unsqueeze(-1) + past_gpu
+                kv_idx = torch.arange(num_gpu_tokens, device=query.device).unsqueeze(0)
+                scores_gpu = scores_gpu.masked_fill(~(kv_idx <= q_idx).unsqueeze(0).unsqueeze(0), float("-inf"))
+
             gpu_max = scores_gpu.max(dim=-1, keepdim=True).values
             exp_gpu = torch.exp(scores_gpu - gpu_max)
             gpu_lse = exp_gpu.sum(dim=-1, keepdim=True)
-            gpu_out = torch.matmul(exp_gpu, v_gpu)  # unnormalized sum
+            gpu_out = torch.matmul(exp_gpu, v_gpu)
 
         # 2. CPU tier attention (offloaded tokens)
         cpu_out: torch.Tensor | None = None
@@ -508,16 +522,15 @@ class FlexGenKVLayer(DynamicLayer):
         cpu_lse: torch.Tensor | None = None
 
         if self.num_cpu_tokens > 0:
-            query_cpu = query.to(device="cpu")
+            query_cpu = q_f32.to(device="cpu")
             if self.quantize_kv:
                 k_p, k_s, k_m = self.cpu_keys
                 v_p, v_s, v_m = self.cpu_values
-                orig_dtype = query.dtype
-                k_cpu = dequantize_4bit_group(k_p, k_s, k_m, orig_dtype, self.group_size)
-                v_cpu = dequantize_4bit_group(v_p, v_s, v_m, orig_dtype, self.group_size)
+                k_cpu = dequantize_4bit_group(k_p, k_s, k_m, torch.float32, self.group_size)
+                v_cpu = dequantize_4bit_group(v_p, v_s, v_m, torch.float32, self.group_size)
             else:
-                k_cpu = self.cpu_keys
-                v_cpu = self.cpu_values
+                k_cpu = self.cpu_keys.float()
+                v_cpu = self.cpu_values.float()
 
             num_kv = k_cpu.shape[1]
             group_size = num_q // num_kv
@@ -535,7 +548,7 @@ class FlexGenKVLayer(DynamicLayer):
             cpu_lse = cpu_lse_val.to(device=query.device)
             cpu_out = cpu_out_val.to(device=query.device)
 
-        # 3. Merge tiers via online softmax
+        # 3. Merge tiers via FP32 online softmax LSE
         if gpu_out is not None and cpu_out is not None:
             combined_max = torch.maximum(gpu_max, cpu_max)
             alpha_gpu = torch.exp(gpu_max - combined_max)
@@ -544,15 +557,14 @@ class FlexGenKVLayer(DynamicLayer):
             lse_total = (gpu_lse * alpha_gpu) + (cpu_lse * alpha_cpu)
             lse_total_clamped = lse_total.clamp(min=1e-5)
             merged_out = (gpu_out * alpha_gpu + cpu_out * alpha_cpu) / lse_total_clamped
-            # Safety check against all -inf
-            merged_out = torch.nan_to_num(merged_out, nan=0.0)
+            merged_out = torch.nan_to_num(merged_out, nan=0.0).to(query.dtype)
             return merged_out, transfer_bytes
         elif gpu_out is not None:
             lse_clamped = gpu_lse.clamp(min=1e-5)
-            return torch.nan_to_num(gpu_out / lse_clamped, nan=0.0), transfer_bytes
+            return torch.nan_to_num(gpu_out / lse_clamped, nan=0.0).to(query.dtype), transfer_bytes
         elif cpu_out is not None:
             lse_clamped = cpu_lse.clamp(min=1e-5)
-            return torch.nan_to_num(cpu_out / lse_clamped, nan=0.0), transfer_bytes
+            return torch.nan_to_num(cpu_out / lse_clamped, nan=0.0).to(query.dtype), transfer_bytes
         else:
             return torch.zeros_like(query), transfer_bytes
 
@@ -596,7 +608,7 @@ class FlexGenKVCache(Cache):
         cpu_cache_tokens: int = 32768,
         quantize_kv: bool = True,
         group_size: int = 64,
-        cpu_delegation: bool = False,
+        cpu_delegation: bool = True,
     ):
         if int(gpu_cache_tokens) < 0:
             raise ValueError(f"gpu_cache_tokens must be >= 0, got {gpu_cache_tokens}")

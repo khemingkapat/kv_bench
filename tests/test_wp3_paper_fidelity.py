@@ -551,24 +551,50 @@ class TestWP3PaperFidelityAll9(unittest.TestCase):
         k_out, v_out = cache.update(short_k, short_v, layer_idx=0)
         self.assertEqual(k_out.shape[-2], 12, "Prompt tokens < 16 must bypass episodic clustering")
 
-        # 2. Host CPU Episode Bank and Dynamic Query Routing:
-        # Cache must maintain episode_bank and allow routing incoming query to the best-matching episode
-        self.assertTrue(
-            hasattr(cache, "episode_bank"),
-            "EpiCacheCache must maintain an episode_bank on Host CPU memory",
-        )
-        self.assertTrue(
-            hasattr(cache, "route_query_to_active_episode"),
-            "EpiCacheCache must implement route_query_to_active_episode()",
-        )
+        # 2. Host CPU Episode Bank and Dynamic Query Routing on real micro-Qwen3 forward pass:
+        from transformers import AutoModelForCausalLM, Qwen3Config
 
-        # 3. Telemetry verification:
-        mock_out = SimpleNamespace(prompt_tokens=2048, generated_tokens=64)
-        metrics = technique.extra_metrics(None, mock_out)
-        self.assertTrue(
-            metrics.get("episodic_routing_active", False),
-            "extra_metrics['episodic_routing_active'] must be True when routing is supported",
+        cfg = Qwen3Config(
+            vocab_size=256,
+            num_hidden_layers=2,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
         )
+        model = AutoModelForCausalLM.from_config(cfg, attn_implementation="sdpa").eval()
+        technique.setup()
+        try:
+            real_cache = EpiCacheCache(
+                total_layers=2, episode_budget_tokens=16, sink_tokens=2, recent_window=8
+            )
+            # Negative proof before routing: episodic_routing_active must be False
+            self.assertFalse(technique.extra_metrics(None, None)["episodic_routing_active"])
+
+            prompt = torch.randint(0, 256, (1, 32))
+            with torch.no_grad():
+                out_pre = model(prompt, past_key_values=real_cache, use_cache=True)
+                next_tok = out_pre.logits[:, -1:, :].argmax(dim=-1)
+                _ = model(
+                    next_tok,
+                    position_ids=torch.tensor([[32]]),
+                    past_key_values=real_cache,
+                    use_cache=True,
+                )
+
+            self.assertGreater(len(real_cache.episode_bank), 0, "episode_bank must be populated")
+            self.assertIn("k_cpu", real_cache.layers[0].episode_bank[0])
+            self.assertGreater(real_cache.routed_episodes, 0, "decode must route episodes")
+            self.assertGreater(real_cache.pcie_transfer_bytes, 0, "decode must transfer routed episode KV")
+            technique.on_sample_complete(real_cache)
+            metrics = technique.extra_metrics(None, None)
+            self.assertTrue(
+                metrics.get("episodic_routing_active", False),
+                "extra_metrics['episodic_routing_active'] must be True after real episode routing",
+            )
+        finally:
+            technique.teardown()
 
     # -------------------------------------------------------------------------
     # AC-10: Slurm Suite Config and Backwards Compatibility
@@ -619,6 +645,158 @@ class TestWP3PaperFidelityAll9(unittest.TestCase):
         # 4. Backwards compatibility: existing required suites must remain intact
         for required in ("baseline", "wp3_fixed", "settled_eval", "all"):
             self.assertIn(required, suites, f"Existing required suite '{required}' must not be removed")
+
+    # -------------------------------------------------------------------------
+    # AC-11: Gate D Hardened Runtime & Micro-Qwen3 E2E Fidelity Assertions
+    # -------------------------------------------------------------------------
+    def test_qserve_asymmetric_shifted_distribution_and_mins_bytes(self) -> None:
+        """Verify QServeKVLayer uses asymmetric UINT4 + k_mins_buf on shifted distributions."""
+        torch.manual_seed(7)
+        layer = QServeKVLayer(group_size=32, alpha=0.0)
+        k_shifted = torch.randn(1, 2, 16, 64, dtype=torch.float32) * 0.5 + 50.0
+        v_shifted = torch.randn(1, 2, 16, 64, dtype=torch.float32) * 0.5 - 30.0
+        layer.update(k_shifted, v_shifted)
+
+        k_recon = layer.keys
+        v_recon = layer.values
+        self.assertIsNotNone(k_recon)
+        self.assertIsNotNone(v_recon)
+        self.assertLess((k_recon - k_shifted).abs().max().item(), 0.5)
+        self.assertLess((v_recon - v_shifted).abs().max().item(), 0.5)
+
+        t = layer.total_tokens_seen
+        min_bytes = (
+            layer.k_mins_buf[:, :, :t].nelement() * layer.k_mins_buf.element_size()
+            + layer.v_mins_buf[:, :, :t].nelement() * layer.v_mins_buf.element_size()
+        )
+        self.assertGreater(min_bytes, 0)
+        self.assertGreaterEqual(layer.quantized_bytes, min_bytes)
+
+    def test_shadowkv_and_arkvale_per_head_and_zero_bounce(self) -> None:
+        """Verify zero prefill H2D bounce and distinct per-KV-head chunk/page selection."""
+        torch.manual_seed(11)
+        b, h_q, h_kv, d = 1, 4, 2, 32
+
+        skv = ShadowKVLayer(
+            svd_rank=16, chunk_size=8, topk_chunks=1, outlier_ratio=0.05, local_window_tokens=8, svd_threshold_tokens=16
+        )
+        k_pre = torch.randn(b, h_kv, 128, d, dtype=torch.float32)
+        v_pre = torch.randn(b, h_kv, 128, d, dtype=torch.float32)
+        skv.update(k_pre[:, :, :64], v_pre[:, :, :64])
+        skv.update(k_pre[:, :, 64:], v_pre[:, :, 64:])
+        self.assertEqual(skv.prefill_h2d_bounce_bytes, 0)
+        skv.prune()
+        cands = sorted(skv._candidate_tokens.keys())
+        self.assertGreaterEqual(len(cands), 2)
+        q_skv = torch.zeros(b, h_q, 1, d, dtype=torch.float32)
+        q_skv[:, 0:2, :, :] = skv.landmarks[:, 0:1, cands[0] : cands[0] + 1, :] * 10.0
+        q_skv[:, 2:4, :, :] = skv.landmarks[:, 1:2, cands[1] : cands[1] + 1, :] * 10.0
+        skv.resolve_sparse_kv(q_skv)
+        self.assertIsNotNone(skv.cached_sparse_pos)
+        self.assertFalse(torch.equal(skv.cached_sparse_pos[0, 0], skv.cached_sparse_pos[0, 1]))
+
+        k_ark = torch.zeros(b, h_kv, 64, d, dtype=torch.float32)
+        k_ark[:, 0, 8:16, :8] = 5.0
+        k_ark[:, 1, 24:32, 8:16] = 5.0
+        q_ark = torch.zeros(b, h_q, 1, d, dtype=torch.float32)
+        q_ark[:, 0:2, :, :8] = 5.0
+        q_ark[:, 2:4, :, 8:16] = 5.0
+        ark = ArkValeLayer(layer_idx=2, page_size=8, active_pages_budget=3, exempt_early_layers=2)
+        ark.update(k_ark[:, :, :32], v_pre[:, :, :32])
+        ark.update(k_ark[:, :, 32:], v_pre[:, :, 32:64])
+        self.assertEqual(ark.prefill_h2d_bounce_bytes, 0)
+        ark.resolve_active_kv(q_ark)
+        self.assertNotEqual(set(ark._head_page_to_slot[(0, 0)].keys()), set(ark._head_page_to_slot[(0, 1)].keys()))
+
+    def test_micro_qwen3_runtime_e2e_fidelity(self) -> None:
+        """Run real multi-chunk prefill + decode on micro-Qwen3 for FlexGen-KV, HeadQ, and InfiniGen."""
+        import torch.nn.functional as F
+        from transformers import AutoModelForCausalLM, Qwen3Config
+
+        torch.manual_seed(42)
+        cfg = Qwen3Config(
+            vocab_size=256,
+            num_hidden_layers=2,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+        )
+        model = AutoModelForCausalLM.from_config(cfg, attn_implementation="sdpa").eval()
+        c1 = torch.randint(0, 256, (1, 24))
+        c2 = torch.randint(0, 256, (1, 24))
+        full_x = torch.cat([c1, c2], dim=-1)
+        with torch.no_grad():
+            ref_logits = model(full_x, use_cache=True).logits[:, -1, :]
+
+        hq_tech = get_technique("headq", rank=4, sidecode_bits=4)
+        hq_tech.setup()
+        try:
+            hq_cache = hq_tech.pytorch_cache_factory()()
+            with torch.no_grad():
+                hq_out = model(full_x, past_key_values=hq_cache, use_cache=True)
+                hq_logits = hq_out.logits[:, -1, :]
+                _ = model(
+                    hq_logits.argmax(-1, keepdim=True),
+                    position_ids=torch.tensor([[48]]),
+                    past_key_values=hq_cache,
+                    use_cache=True,
+                )
+            kl = F.kl_div(
+                F.log_softmax(hq_logits.float(), dim=-1),
+                F.softmax(ref_logits.float(), dim=-1),
+                reduction="batchmean",
+            ).item()
+            top1 = (hq_logits.argmax(-1) == ref_logits.argmax(-1)).float().mean().item()
+            self.assertLess(kl, 0.5)
+            self.assertGreaterEqual(top1, 0.80)
+            self.assertIsNotNone(hq_cache.layers[0].value_precision_mask)
+            self.assertIsNotNone(hq_cache.layers[0]._v_high_values)
+        finally:
+            hq_tech.teardown()
+
+        fg_tech = get_technique("flexgen_kv", gpu_cache_tokens=16, group_size=16)
+        fg_tech.setup()
+        try:
+            fg_cache = fg_tech.pytorch_cache_factory()()
+            self.assertTrue(fg_cache.cpu_delegation)
+            with torch.no_grad():
+                _ = model(c1, position_ids=torch.arange(0, 24).unsqueeze(0), past_key_values=fg_cache, use_cache=True)
+                fg_cache.prune_after_chunk()
+                o2 = model(c2, position_ids=torch.arange(24, 48).unsqueeze(0), past_key_values=fg_cache, use_cache=True)
+                fg_cache.prune_after_chunk()
+                o3 = model(
+                    o2.logits[:, -1:, :].argmax(-1),
+                    position_ids=torch.tensor([[48]]),
+                    past_key_values=fg_cache,
+                    use_cache=True,
+                )
+            self.assertEqual(o3.logits.shape, (1, 1, 256))
+            self.assertGreater(fg_cache.layers[0].num_cpu_tokens, 0)
+        finally:
+            fg_tech.teardown()
+
+        ig_tech = get_technique("infinigen", block_size=8, max_budget_ratio=0.5)
+        ig_tech.setup()
+        try:
+            ig_cache = ig_tech.pytorch_cache_factory()()
+            with torch.no_grad():
+                _ = model(c1, position_ids=torch.arange(0, 24).unsqueeze(0), past_key_values=ig_cache, use_cache=True)
+                o2 = model(c2, position_ids=torch.arange(24, 48).unsqueeze(0), past_key_values=ig_cache, use_cache=True)
+                o3 = model(
+                    o2.logits[:, -1:, :].argmax(-1),
+                    position_ids=torch.tensor([[48]]),
+                    past_key_values=ig_cache,
+                    use_cache=True,
+                )
+            self.assertEqual(o3.logits.shape, (1, 1, 256))
+            self.assertTrue(ig_cache.layers[0]._rot_from_q_proj)
+            self.assertGreater(len(ig_cache.hook_handles), 0)
+            ig_cache.reset()
+            self.assertEqual(len(ig_cache.hook_handles), 0)
+        finally:
+            ig_tech.teardown()
 
 
 if __name__ == "__main__":

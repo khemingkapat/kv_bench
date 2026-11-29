@@ -32,14 +32,9 @@ def _batched_pca_basis(
     """
     num_groups, m, d = x_batched.shape
     x_f = x_batched.float()
-    # Skip mean-centering when M == 1 to avoid zeroing out the single sample.
-    if m > 1:
-        x_centered = x_f - x_f.mean(dim=1, keepdim=True)
-    else:
-        x_centered = x_f
-
+    # Uncentered second-moment SVD (E[Q^T Q]) preserves dominant attention directions.
     try:
-        _, _, vh = torch.linalg.svd(x_centered, full_matrices=(m < rank))
+        _, _, vh = torch.linalg.svd(x_f, full_matrices=(m < rank))
         basis = vh[:, :rank, :].transpose(-2, -1).contiguous()
     except Exception:
         q_rand = torch.eye(d, rank, dtype=torch.float32, device=x_batched.device)
@@ -117,10 +112,12 @@ def compute_per_head_query_pca_basis(
 
 def quantize_key_2bit(
     k: "torch.Tensor",
+    group_size: int | None = None,
 ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
     """Quantize Key vector to symmetric 2-bit representation ({-1.5, -0.5, +0.5, +1.5} * scale).
 
-    Uses Gaussian-optimal per-token RMS step size (rms * 0.9957) computed in FP32.
+    Uses Gaussian-optimal RMS step size (rms * 0.9957) computed in FP32, either per-token
+    (when ``group_size`` is None) or per-group along head_dim.
     Packs 4 2-bit values into one uint8 byte.
 
     Returns:
@@ -133,22 +130,31 @@ def quantize_key_2bit(
     if dim % 4 != 0:
         raise ValueError(f"Head dimension must be divisible by 4 for 2-bit packing, got {dim}")
 
-    k_f = k.float()
-    rms = torch.sqrt(k_f.pow(2).mean(dim=-1, keepdim=True))
-    scale_f = (rms * 0.9957).clamp(min=1e-6)
-
-    # Map {-1.5, -0.5, +0.5, +1.5} <-> {0, 1, 2, 3}
-    u2 = torch.round(k_f / scale_f + 1.5).clamp(0, 3).to(torch.uint8)
-    scale = scale_f.to(k.dtype)
-    levels = u2.to(k.dtype) - 1.5
-    dequant = (levels * scale).to(k.dtype)
+    if group_size is not None and group_size > 0 and dim % group_size == 0:
+        num_groups = dim // group_size
+        k_f = k.float().reshape(*k.shape[:-1], num_groups, group_size)
+        rms = torch.sqrt(k_f.pow(2).mean(dim=-1, keepdim=True))
+        scale_f = (rms * 0.9957).clamp(min=1e-6)
+        u2 = torch.round(k_f / scale_f + 1.5).clamp(0, 3).to(torch.uint8)
+        scale = scale_f.squeeze(-1).to(k.dtype)
+        levels = u2.to(k.dtype) - 1.5
+        dequant = (levels * scale_f.to(k.dtype)).reshape_as(k).to(k.dtype)
+        u2_flat = u2.reshape(*k.shape[:-1], dim)
+    else:
+        k_f = k.float()
+        rms = torch.sqrt(k_f.pow(2).mean(dim=-1, keepdim=True))
+        scale_f = (rms * 0.9957).clamp(min=1e-6)
+        u2_flat = torch.round(k_f / scale_f + 1.5).clamp(0, 3).to(torch.uint8)
+        scale = scale_f.to(k.dtype)
+        levels = u2_flat.to(k.dtype) - 1.5
+        dequant = (levels * scale).to(k.dtype)
 
     # Pack 4 consecutive 2-bit values into one byte
     packed = (
-        (u2[..., 0::4])
-        | (u2[..., 1::4] << 2)
-        | (u2[..., 2::4] << 4)
-        | (u2[..., 3::4] << 6)
+        (u2_flat[..., 0::4])
+        | (u2_flat[..., 1::4] << 2)
+        | (u2_flat[..., 2::4] << 4)
+        | (u2_flat[..., 3::4] << 6)
     )
 
     return packed, scale, dequant
@@ -159,6 +165,7 @@ def dequantize_key_2bit(
     scale: "torch.Tensor",
     original_dim: int,
     dtype: "torch.dtype" = torch.bfloat16,
+    group_size: int | None = None,
 ) -> "torch.Tensor":
     """Dequantize packed symmetric 2-bit Key tensor."""
     if torch is None:
@@ -177,6 +184,11 @@ def dequantize_key_2bit(
     unpacked[..., 2::4] = b2
     unpacked[..., 3::4] = b3
 
+    if group_size is not None and group_size > 0 and original_dim % group_size == 0:
+        num_groups = original_dim // group_size
+        unpacked_g = unpacked.reshape(*unpacked.shape[:-1], num_groups, group_size)
+        return (unpacked_g * scale.unsqueeze(-1).to(dtype)).reshape(shape).to(dtype)
+
     return (unpacked * scale.to(dtype)).to(dtype)
 
 
@@ -185,12 +197,12 @@ def compute_key_sidecode(
     basis: "torch.Tensor",
     sidecode_bits: int = 4,
 ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
-    """Project key reconstruction residual onto top-r query PCA basis and quantize to 4 bits.
+    """Project key reconstruction residual onto top-r query basis and quantize to sidecode_bits.
 
     Args:
         k_residual: Tensor of shape (..., d) representing e = k - k_base.
         basis: Orthonormal basis matrix of shape (d, r).
-        sidecode_bits: Bitwidth for residual code coordinates (default: 4).
+        sidecode_bits: Bitwidth for residual code coordinates (2, 4, or 8; default: 4).
 
     Returns:
         Tuple of (packed_code, scale, dequantized_projection).
@@ -198,10 +210,25 @@ def compute_key_sidecode(
     if torch is None:
         raise RuntimeError("PyTorch is required for compute_key_sidecode")
 
+    bits = int(sidecode_bits)
     # Project residual: z = e @ basis, shape (..., r)
     z_proj = torch.matmul(k_residual.float(), basis.float()).to(k_residual.dtype)
 
-    # 4-bit uniform quantization in [-8, 7]
+    if bits == 8:
+        scale = z_proj.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 127.0
+        q = torch.round(z_proj / scale).clamp(-128, 127).to(torch.int8)
+        z_dequant = q.to(k_residual.dtype) * scale.to(k_residual.dtype)
+        return q.view(torch.uint8), scale, z_dequant
+
+    if bits == 2:
+        rms = torch.sqrt(z_proj.float().pow(2).mean(dim=-1, keepdim=True))
+        scale = (rms * 0.9957).clamp(min=1e-6).to(k_residual.dtype)
+        u2 = torch.round(z_proj / scale + 1.5).clamp(0, 3).to(torch.uint8)
+        z_dequant = (u2.to(k_residual.dtype) - 1.5) * scale
+        packed = u2[..., 0::4] | (u2[..., 1::4] << 2) | (u2[..., 2::4] << 4) | (u2[..., 3::4] << 6)
+        return packed, scale, z_dequant
+
+    # Default 4-bit uniform quantization in [-8, 7]
     scale = z_proj.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7.0
     q = torch.round(z_proj / scale).clamp(-8, 7).to(torch.int8)
     z_dequant = q.to(k_residual.dtype) * scale.to(k_residual.dtype)
@@ -218,10 +245,25 @@ def dequantize_key_sidecode(
     scale: "torch.Tensor",
     rank: int,
     dtype: "torch.dtype" = torch.bfloat16,
+    sidecode_bits: int = 4,
 ) -> "torch.Tensor":
-    """Dequantize 4-bit side-code into continuous r-dimensional projection vector."""
+    """Dequantize side-code into continuous r-dimensional projection vector."""
     if torch is None:
         raise RuntimeError("PyTorch is required for dequantize_key_sidecode")
+
+    bits = int(sidecode_bits)
+    if bits == 8:
+        return (packed.view(torch.int8).to(dtype) * scale.to(dtype)).to(dtype)
+
+    if bits == 2:
+        shape = list(packed.shape)
+        shape[-1] = rank
+        unpacked = torch.empty(shape, dtype=dtype, device=packed.device)
+        unpacked[..., 0::4] = (packed & 0x03).to(dtype) - 1.5
+        unpacked[..., 1::4] = ((packed >> 2) & 0x03).to(dtype) - 1.5
+        unpacked[..., 2::4] = ((packed >> 4) & 0x03).to(dtype) - 1.5
+        unpacked[..., 3::4] = ((packed >> 6) & 0x03).to(dtype) - 1.5
+        return (unpacked * scale.to(dtype)).to(dtype)
 
     low = (packed & 0x0F).to(torch.int8) - 8
     high = ((packed >> 4) & 0x0F).to(torch.int8) - 8
@@ -237,10 +279,22 @@ def dequantize_key_sidecode(
 
 def quantize_value_4bit(
     v: "torch.Tensor",
+    group_size: int | None = None,
 ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
     """Quantize Value vector to 4-bit uniform representation (16 levels in [-8, 7])."""
     if torch is None:
         raise RuntimeError("PyTorch is required for quantize_value_4bit")
+
+    dim = v.size(-1)
+    if group_size is not None and group_size > 0 and dim % group_size == 0:
+        num_groups = dim // group_size
+        v_g = v.reshape(*v.shape[:-1], num_groups, group_size)
+        scale_g = v_g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7.0
+        q_g = torch.round(v_g / scale_g).clamp(-8, 7).to(torch.int8)
+        dequant = (q_g.to(v.dtype) * scale_g.to(v.dtype)).reshape_as(v)
+        u4 = (q_g.reshape_as(v) + 8).to(torch.uint8)
+        packed = u4[..., 0::2] | (u4[..., 1::2] << 4)
+        return packed, scale_g.squeeze(-1), dequant
 
     scale = v.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7.0
     q = torch.round(v / scale).clamp(-8, 7).to(torch.int8)
@@ -256,6 +310,7 @@ def dequantize_value_4bit(
     scale: "torch.Tensor",
     original_dim: int,
     dtype: "torch.dtype" = torch.bfloat16,
+    group_size: int | None = None,
 ) -> "torch.Tensor":
     """Dequantize packed 4-bit Value tensor."""
     if torch is None:
@@ -269,6 +324,11 @@ def dequantize_value_4bit(
     unpacked = torch.empty(shape, dtype=torch.int8, device=packed.device)
     unpacked[..., 0::2] = low
     unpacked[..., 1::2] = high
+
+    if group_size is not None and group_size > 0 and original_dim % group_size == 0:
+        num_groups = original_dim // group_size
+        unpacked_g = unpacked.to(dtype).reshape(*unpacked.shape[:-1], num_groups, group_size)
+        return (unpacked_g * scale.unsqueeze(-1).to(dtype)).reshape(shape).to(dtype)
 
     return (unpacked.to(dtype) * scale.to(dtype)).to(dtype)
 
@@ -412,6 +472,9 @@ def _install_pytorch_headq_hooks() -> None:
                         corrected_k = layer.keys
                         if corrected_k is not None and corrected_k.shape == key.shape:
                             key = corrected_k.to(dtype=query.dtype, device=query.device)
+                        corrected_v = layer.values
+                        if corrected_v is not None and corrected_v.shape == value.shape:
+                            value = corrected_v.to(dtype=query.dtype, device=query.device)
 
         return orig_sdpa(module, query, key, value, *args, **kwargs)
 

@@ -72,14 +72,12 @@ class EpiCacheLayer(DynamicLayer):
             alpha=self.layer_sensitivity_alpha,
         )
         self.sensitivity_budget: int = budgets.get(self.layer_idx, self.episode_budget_tokens)
-        # HuggingFace causal models construct a single shared 4D causal_mask using layer 0's
-        # past sequence length for all full-attention layers. Keep retained KV sequence lengths
-        # aligned across layers at the exact average budget (total_layers * episode_budget_tokens)
-        # so multi-chunk prefill (q_len > 1) never hits cross-layer mask dimension mismatches.
-        self.layer_budget: int = self.episode_budget_tokens
+        self.layer_budget: int = self.sensitivity_budget
 
         self._original_positions: torch.Tensor | None = None
         self.total_tokens_seen: int = 0
+        self.episode_bank: dict[int, dict[str, Any]] = {}
+        self._next_ep_idx: int = 0
 
     @property
     def original_positions(self) -> list[int]:
@@ -115,21 +113,67 @@ class EpiCacheLayer(DynamicLayer):
         self.total_tokens_seen += new_tokens
 
         cache = get_active_epicache_cache()
-        if cache is not None and new_tokens > 1 and not cache.episode_bank:
+        if new_tokens >= 16:
             num_episodes = 4
             tokens_per_ep = max(1, new_tokens // num_episodes)
+            ep_budget = max(1, self.layer_budget // num_episodes)
+            use_pin = bool(torch.cuda.is_available())
             for ep in range(num_episodes):
                 ep_start = ep * tokens_per_ep
                 ep_end = (ep + 1) * tokens_per_ep if ep < num_episodes - 1 else new_tokens
                 if ep_end > ep_start:
                     ep_k = key_states[:, :, ep_start:ep_end, :]
-                    centroid = ep_k.mean(dim=(0, 1, 2))
-                    cache.episode_bank[ep] = {"centroid": centroid, "tokens": ep_end - ep_start}
+                    ep_v = value_states[:, :, ep_start:ep_end, :]
+                    ep_k_p, ep_v_p, ep_ret_idx = evict_block_prefill(
+                        ep_k,
+                        ep_v,
+                        budget=ep_budget,
+                        sink_tokens=min(self.sink_tokens, ep_budget),
+                        recent_window=min(self.recent_window, ep_budget),
+                    )
+                    medoid = ep_k_p.mean(dim=(0, 1, 2)).detach().cpu()
+                    k_cpu = ep_k_p.detach().cpu()
+                    v_cpu = ep_v_p.detach().cpu()
+                    if use_pin:
+                        k_cpu = k_cpu.pin_memory()
+                        v_cpu = v_cpu.pin_memory()
+                    ep_pos = new_pos[ep_ret_idx].detach().cpu()
+                    ep_id = self._next_ep_idx
+                    self._next_ep_idx += 1
+                    self.episode_bank[ep_id] = {
+                        "k_cpu": k_cpu,
+                        "v_cpu": v_cpu,
+                        "positions": ep_pos,
+                        "medoid": medoid,
+                        "tokens": int(ep_k_p.shape[-2]),
+                    }
+                    if cache is not None and self.layer_idx == 0:
+                        cache.episode_bank[ep_id] = {
+                            "centroid": medoid,
+                            "tokens": int(ep_k_p.shape[-2]),
+                        }
 
         if new_tokens == 1 and self.keys.shape[-2] > self.layer_budget:
             self.prune()
 
         return self.keys, self.values
+
+    def resolve_routed_kv(self, ep_idx: int, device: Any) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Transfer routed episode KV from pinned CPU RAM to GPU and merge with GPU sinks/recent."""
+        ep_data = self.episode_bank.get(ep_idx)
+        if ep_data is None:
+            assert self.keys is not None and self.values is not None
+            return self.keys, self.values, 0
+        k_gpu = ep_data["k_cpu"].to(device=device, non_blocking=False)
+        v_gpu = ep_data["v_cpu"].to(device=device, non_blocking=False)
+        transferred_bytes = (
+            k_gpu.nelement() * k_gpu.element_size() + v_gpu.nelement() * v_gpu.element_size()
+        )
+        if self.keys is not None and self.values is not None:
+            k_active = torch.cat([k_gpu, self.keys], dim=-2)
+            v_active = torch.cat([v_gpu, self.values], dim=-2)
+            return k_active, v_active, transferred_bytes
+        return k_gpu, v_gpu, transferred_bytes
 
     def prune(self) -> None:
         """Prune retained block buffer to budget, preserving sink, recent window, and salient keys."""
@@ -157,6 +201,8 @@ class EpiCacheLayer(DynamicLayer):
     def reset(self) -> None:
         self.total_tokens_seen = 0
         self._original_positions = None
+        self.episode_bank.clear()
+        self._next_ep_idx = 0
         super().reset()
 
 
@@ -186,6 +232,8 @@ class EpiCacheCache(Cache):
         self.sink_tokens = int(sink_tokens)
         self.recent_window = int(recent_window)
         self.episode_bank: dict[int, Any] = {}
+        self.routed_episodes: int = 0
+        self.pcie_transfer_bytes: int = 0
 
         super().__init__(
             layer_class_to_replicate=lambda: EpiCacheLayer(

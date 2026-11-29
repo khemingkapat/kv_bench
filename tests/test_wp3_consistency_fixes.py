@@ -33,7 +33,7 @@ class TestPhysicalBitwidthTelemetry(unittest.TestCase):
         self.assertAlmostEqual(QServeKVCache(group_size=32).effective_bits_per_scalar, 4.50, places=4)
         self.assertAlmostEqual(TurboQuantCache().effective_bits_per_scalar, 4.375, places=4)
         self.assertAlmostEqual(HeadQCache().effective_bits_per_scalar, 3.25, places=4)
-        self.assertAlmostEqual(CacheGenCache().effective_bits_per_scalar, 6.392, places=4)
+        self.assertAlmostEqual(CacheGenCache().effective_bits_per_scalar, 6.40, places=4)
 
     def test_diagnostic_reads_cache_effective_bits_per_scalar(self) -> None:
         sample = {"id": "s1", "task_type": "fact_recall"}

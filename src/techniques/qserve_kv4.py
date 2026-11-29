@@ -442,6 +442,62 @@ def compute_gqa_qserve_attention(
     return attn_output, attn_weights
 
 
+_PYTORCH_HOOKS_INSTALLED: bool = False
+_ORIG_SDPA: Any = None
+
+
+def _install_pytorch_qserve_hooks() -> None:
+    """Install lightweight SDPA wrapper for post-RoPE query SmoothAttention calibration."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if _PYTORCH_HOOKS_INSTALLED:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from src.techniques.qserve_cache import get_active_qserve_cache
+    except ImportError:
+        return
+
+    current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+    if current is None:
+        return
+    if getattr(current, "_is_qserve_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
+
+    _ORIG_SDPA = current
+
+    def qserve_sdpa_attention_forward(module, query, key, value, attention_mask=None, *args, **kwargs):
+        cache = get_active_qserve_cache()
+        if cache is not None and getattr(cache, "is_qserve", False):
+            layer_idx = getattr(module, "layer_idx", None)
+            if layer_idx is not None and 0 <= layer_idx < len(cache.layers):
+                layer = cache.layers[layer_idx]
+                if not getattr(layer, "_q_calibrated", False) and query.shape[-2] >= 1:
+                    layer.calibrate_smooth_with_query(query, key)
+                    key = layer.keys if layer.keys is not None else key
+        return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
+
+    qserve_sdpa_attention_forward._is_qserve_sdpa_wrapper = True  # type: ignore[attr-defined]
+    ALL_ATTENTION_FUNCTIONS.register("sdpa", qserve_sdpa_attention_forward)
+    _PYTORCH_HOOKS_INSTALLED = True
+
+
+def _uninstall_pytorch_qserve_hooks() -> None:
+    """Restore original SDPA attention forward in transformers ALL_ATTENTION_FUNCTIONS."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if not _PYTORCH_HOOKS_INSTALLED or _ORIG_SDPA is None:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(current, "_is_qserve_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        _PYTORCH_HOOKS_INSTALLED = False
+        _ORIG_SDPA = None
+    except ImportError:
+        pass
+
+
 @register("qserve_kv4")
 class QServeKV4Technique(Technique):
     """QServe KV4: SmoothAttention outlier suppression + 4-bit KV Cache quantization.
@@ -494,6 +550,7 @@ class QServeKV4Technique(Technique):
         )
 
     def setup(self) -> None:
+        _install_pytorch_qserve_hooks()
         self._sample_count = 0
         self._accum_quantized_bytes = 0
         if (
@@ -506,12 +563,18 @@ class QServeKV4Technique(Technique):
                 (1, 1, 1, self.group_size // 2), dtype=torch.uint8, device="cuda"
             )
             tiny_scales = torch.ones((1, 1, 1, 1, 1), dtype=torch.bfloat16, device="cuda")
-            dequantize_kv_int4(
+            tiny_mins = torch.zeros((1, 1, 1, 1, 1), dtype=torch.bfloat16, device="cuda")
+            dequantize_kv_uint4(
                 tiny_packed,
                 tiny_scales,
+                tiny_mins,
                 original_dtype=torch.bfloat16,
                 group_size=self.group_size,
             )
+
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_qserve_hooks()
 
     def on_sample_complete(self, cache: Any) -> None:
         if cache is None:

@@ -98,8 +98,14 @@ class H2OLayer(DynamicLayer):
         self.cumulative_scores: torch.Tensor | None = None
         self._original_positions: torch.Tensor | None = None
         self._per_head_orig_pos: torch.Tensor | None = None
-        self.per_head_positions: list[list[list[int]]] | None = None
         self.total_tokens_seen: int = 0
+
+    @property
+    def per_head_positions(self) -> list[list[list[int]]] | None:
+        """Lazily materialize per-head original positions to avoid per-step D2H syncs."""
+        if self._per_head_orig_pos is None:
+            return None
+        return self._per_head_orig_pos.tolist()
 
     @property
     def original_positions(self) -> list[int]:
@@ -183,7 +189,6 @@ class H2OLayer(DynamicLayer):
                     .expand(batch, num_kv, -1)
                 )
                 all_idx = torch.sort(torch.cat([topk_hh, recent_idx], dim=-1), dim=-1).values
-                self.per_head_positions = all_idx.tolist()
 
                 idx_exp = all_idx.unsqueeze(-1).expand(-1, -1, -1, d)
                 self.keys = torch.gather(self.keys, dim=2, index=idx_exp)
@@ -191,7 +196,6 @@ class H2OLayer(DynamicLayer):
                 self.cumulative_scores = torch.gather(self.cumulative_scores, dim=2, index=all_idx)
                 if self._per_head_orig_pos is not None:
                     self._per_head_orig_pos = torch.gather(self._per_head_orig_pos, dim=2, index=all_idx)
-                    self.per_head_positions = self._per_head_orig_pos.tolist()
                     self._original_positions = self._per_head_orig_pos[0, 0]
             else:
                 idx_tensor = compute_h2o_retained_indices_gpu(
@@ -211,7 +215,6 @@ class H2OLayer(DynamicLayer):
                     self._per_head_orig_pos = torch.index_select(
                         self._per_head_orig_pos, dim=-1, index=idx_tensor
                     )
-                    self.per_head_positions = self._per_head_orig_pos.tolist()
                     self._original_positions = self._per_head_orig_pos[0, 0]
                 else:
                     self.per_head_positions = [
