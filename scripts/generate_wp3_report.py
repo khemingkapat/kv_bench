@@ -169,9 +169,9 @@ TECHNIQUES: list[dict[str, Any]] = [
             "layer-tiered bit allocation across shallow, middle, and deep transformer layers."
         ),
         "mechanism_note": (
-            "Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=2. "
-            "Aggressive 2-bit quantization in deep layers reduces memory footprint but can degrade "
-            "fine-grained multi-hop and exact-match retrieval."
+            "Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=4. "
+            "Layer-tiered 8/4/4-bit anchor-delta quantization preserves exact-match NIAH recall while "
+            "keeping memory bounded, though delta packing adds moderate host/device overhead."
         ),
     },
     {
@@ -203,9 +203,9 @@ TECHNIQUES: list[dict[str, Any]] = [
             "and page-in only the relevant KV pages per query."
         ),
         "mechanism_note": (
-            "Tested with page_size=16, active_pages_budget=16, and exempt_early_layers=2. "
-            "While GPU-resident pages stay tightly bounded, post-hoc retention inspection sees "
-            "only the active GPU-resident pages unless offloaded pages are recalled."
+            "Tested with page_size=16, active_pages_budget=128, and exempt_early_layers=2. "
+            "While GPU-resident pages stay bounded, full CPU pinned page buffers raise host RSS at "
+            "16K and exhaust host memory at 32K under 32 GiB cluster limits."
         ),
     },
     {
@@ -322,12 +322,17 @@ def aggregate_capabilities(lm_res: list[dict] | None) -> dict[str, tuple[float |
     return out
 
 
+def _is_valid_hw_row(r: dict) -> bool:
+    return r.get("status") == "SUCCESS" and r.get("tpot_mean_ms", 0) > 0 and r.get("peak_alloc_mb", 0) > 0
+
+
 def plot_hardware_sweep(tech: dict, hw_res: list[dict], base_hw: list[dict], out_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2), dpi=150)
     ctxs = [r["requested_ctx"] for r in hw_res]
-    vram = [r["peak_alloc_mb"] for r in hw_res]
-    tpot = [r["tpot_mean_ms"] for r in hw_res]
-    ttft = [r["ttft_sec"] for r in hw_res]
+    vram = [r["peak_alloc_mb"] if _is_valid_hw_row(r) else np.nan for r in hw_res]
+    tpot = [r["tpot_mean_ms"] if _is_valid_hw_row(r) else np.nan for r in hw_res]
+    ttft = [r["ttft_sec"] if _is_valid_hw_row(r) else np.nan for r in hw_res]
+    failed_ctxs = [r["requested_ctx"] for r in hw_res if not _is_valid_hw_row(r)]
 
     b_ctxs = [r["requested_ctx"] for r in base_hw]
     b_vram = [r["peak_alloc_mb"] for r in base_hw]
@@ -363,6 +368,21 @@ def plot_hardware_sweep(tech: dict, hw_res: list[dict], base_hw: list[dict], out
     lines1, labels1 = ax2.get_legend_handles_labels()
     lines2, labels2 = ax2_r.get_legend_handles_labels()
     ax2.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize=8)
+
+    if failed_ctxs:
+        miss_txt = f"Missing (OOM / Failed): {', '.join(str(c) for c in failed_ctxs)}"
+        for ax in (ax1, ax2):
+            ax.text(
+                0.98,
+                0.04,
+                miss_txt,
+                transform=ax.transAxes,
+                ha="right",
+                va="bottom",
+                fontsize=7.5,
+                color="#b02a37",
+                bbox={"boxstyle": "round,pad=0.25", "facecolor": "#fff5f5", "edgecolor": "#f1aeb5"},
+            )
 
     fig.tight_layout()
     fig.savefig(out_path)
@@ -584,36 +604,42 @@ def build_diagnostic_narrative(
     b_lm_tot = sum(r["extra"].get("diag_total_inspected", 0) for r in base_lm)
 
     if hw_res:
+        failed_list = [r for r in hw_res if not _is_valid_hw_row(r)]
+        if failed_list:
+            ctx_str = ", ".join(str(r["requested_ctx"]) for r in failed_list)
+            err_msg = failed_list[0].get("error") or failed_list[0].get("status", "FAILED")
+            cons.append(f"Hardware sweep failed at context(s) **{ctx_str}** (**{err_msg}**).")
         r32 = next((r for r in hw_res if r["requested_ctx"] == 32768), hw_res[-1])
-        vram_diff_pct = (r32["peak_alloc_mb"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
-        tpot_ratio = r32["tpot_mean_ms"] / b32["tpot_mean_ms"]
-        if vram_diff_pct < -5.0:
-            pros.append(
-                f"Reduces peak allocated VRAM at 32K by **{abs(vram_diff_pct):.1f}%** "
-                f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)."
-            )
-        elif vram_diff_pct > 5.0:
-            cons.append(
-                f"Increases peak allocated VRAM at 32K by **+{vram_diff_pct:.1f}%** "
-                f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline) due to auxiliary metadata/prefetch buffers."
-            )
+        if _is_valid_hw_row(r32):
+            vram_diff_pct = (r32["peak_alloc_mb"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
+            tpot_ratio = r32["tpot_mean_ms"] / b32["tpot_mean_ms"]
+            if vram_diff_pct < -5.0:
+                pros.append(
+                    f"Reduces peak allocated VRAM at 32K by **{abs(vram_diff_pct):.1f}%** "
+                    f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)."
+                )
+            elif vram_diff_pct > 5.0:
+                cons.append(
+                    f"Increases peak allocated VRAM at 32K by **+{vram_diff_pct:.1f}%** "
+                    f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline) due to auxiliary metadata/prefetch buffers."
+                )
 
-        if tpot_ratio <= 1.05:
-            pros.append(
-                f"Decode latency at 32K is faster or at parity with baseline "
-                f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok, {1/tpot_ratio:.2f}x speed)."
-            )
-        else:
-            cons.append(
-                f"Decode latency at 32K is **{tpot_ratio:.2f}x slower** than baseline "
-                f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok)."
-            )
+            if tpot_ratio <= 1.05:
+                pros.append(
+                    f"Decode latency at 32K is faster or at parity with baseline "
+                    f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok, {1/tpot_ratio:.2f}x speed)."
+                )
+            else:
+                cons.append(
+                    f"Decode latency at 32K is **{tpot_ratio:.2f}x slower** than baseline "
+                    f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok)."
+                )
 
-        if r32["memcpy_bytes_per_token"] > 10000:
-            cons.append(
-                f"High host-device transfer volume at 32K (**{r32['memcpy_bytes_per_token']:.0f} B/tok**, "
-                f"Host RSS Δ = **{r32['host_rss_delta_mb']:.0f} MB**)."
-            )
+            if r32["memcpy_bytes_per_token"] > 10000:
+                cons.append(
+                    f"High host-device transfer volume at 32K (**{r32['memcpy_bytes_per_token']:.0f} B/tok**, "
+                    f"Host RSS Δ = **{r32['host_rss_delta_mb']:.0f} MB**)."
+                )
     else:
         reasons.append(f"**Hardware Sweep Pending:** `results/{tech['id']}_hardware_pytorch_16gb.json` has not been generated/fetched yet.")
 
@@ -730,7 +756,13 @@ def write_technique_profile(
     elif lm_res:
         plot_longmem_diagnostics(tech, lm_res, base_lm, fig_dir / "longmem_diagnostics.png")
 
-    cfg = (manifest or {}).get("technique_config", {})
+    cfg = dict((manifest or {}).get("technique_config", {}))
+    live_extra = next((r.get("extra", {}) for r in (hw_res or lm_res or []) if _is_valid_hw_row(r)), {})
+    for k in list(cfg.keys()):
+        if k in live_extra:
+            cfg[k] = live_extra[k]
+    if "cpu_delegation" in live_extra:
+        cfg["cpu_delegation"] = live_extra["cpu_delegation"]
     cfg_str = ", ".join(f"`{k}={v}`" for k, v in cfg.items() if k != "cache_class")
 
     lines: list[str] = [
@@ -759,13 +791,26 @@ def write_technique_profile(
     if hw_res:
         lines.append("| Context | Status | Peak Alloc (MB) | Peak Reserved (MB) | Warm TTFT (s) | Cold TTFT (s) | TPOT Mean (ms) | TPOT P95 (ms) | Throughput (tok/s) | Host RSS Δ (MB) | Memcpy (B/tok) |")
         lines.append("|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        failed_notes: list[str] = []
         for r in hw_res:
-            lines.append(
-                f"| {r['requested_ctx']} | {r['status']} | {r['peak_alloc_mb']:.1f} | {r['peak_reserved_mb']:.1f} | "
-                f"{r['ttft_sec']:.3f} | {r['cold_ttft_sec']:.3f} | {r['tpot_mean_ms']:.2f} | {r['tpot_p95_ms']:.2f} | "
-                f"{r['throughput_tok_per_sec']:.2f} | {r['host_rss_delta_mb']:.1f} | {r['memcpy_bytes_per_token']:.1f} |"
-            )
+            if _is_valid_hw_row(r):
+                lines.append(
+                    f"| {r['requested_ctx']} | {r['status']} | {r['peak_alloc_mb']:.1f} | {r['peak_reserved_mb']:.1f} | "
+                    f"{r['ttft_sec']:.3f} | {r['cold_ttft_sec']:.3f} | {r['tpot_mean_ms']:.2f} | {r['tpot_p95_ms']:.2f} | "
+                    f"{r['throughput_tok_per_sec']:.2f} | {r['host_rss_delta_mb']:.1f} | {r['memcpy_bytes_per_token']:.1f} |"
+                )
+            else:
+                err_txt = r.get("error") or r.get("status", "FAILED")
+                failed_notes.append(f"`{r['requested_ctx']}` ({err_txt})")
+                lines.append(
+                    f"| {r['requested_ctx']} | {r.get('status', 'FAILED')} | — | — | — | — | — | — | — | — | — |"
+                )
         lines.extend(["", f"![{tech['name']} Hardware Sweep](../figures/wp3/{tid}/hardware_sweep.png)", ""])
+        if failed_notes:
+            lines.extend([
+                f"> **Missing Data Note:** Context(s) {', '.join(failed_notes)} did not complete (host OOM / process terminated) and are shown as missing (`—`) rather than plotted as `0`.",
+                "",
+            ])
     else:
         lines.extend([f"*Pending: `results/{tid}_hardware_pytorch_16gb.json` has not been generated/fetched yet.*", ""])
 
@@ -896,6 +941,8 @@ def write_technique_profile(
     (PROFILES_DIR / f"{tid}.md").write_text("\n".join(lines), encoding="utf-8")
 
     r32 = next((r for r in hw_res if r["requested_ctx"] == 32768), hw_res[-1]) if hw_res else None
+    r32_ok = r32 is not None and _is_valid_hw_row(r32)
+    hw_failed = [(r["requested_ctx"], r.get("error") or r.get("status", "FAILED")) for r in hw_res if not _is_valid_hw_row(r)]
     if judged:
         lm_pass = judged["correct_samples"]
         lm_tot = judged["total_samples"]
@@ -914,10 +961,12 @@ def write_technique_profile(
         "name": tech["name"],
         "wp": tech["wp"],
         "primary_axis": tech["primary_axis"],
-        "vram_32k": r32["peak_alloc_mb"] if r32 else None,
-        "tpot_32k": r32["tpot_mean_ms"] if r32 else None,
-        "rss_32k": r32["host_rss_delta_mb"] if r32 else None,
-        "memcpy_32k": r32["memcpy_bytes_per_token"] if r32 else None,
+        "vram_32k": r32["peak_alloc_mb"] if r32_ok else None,
+        "tpot_32k": r32["tpot_mean_ms"] if r32_ok else None,
+        "rss_32k": r32["host_rss_delta_mb"] if r32_ok else None,
+        "memcpy_32k": r32["memcpy_bytes_per_token"] if r32_ok else None,
+        "hw_32k_failure": (r32.get("error") or r32.get("status", "FAILED")) if (r32 is not None and not r32_ok) else None,
+        "hw_failed": hw_failed,
         "pg_kl": float(np.nanmean(pg_kl[1])) if pg_kl[1] else None,
         "lm_kl": float(np.nanmean(lm_kl[1])) if lm_kl[1] else None,
         "niah_2k": next((r["extra"]["niah_accuracy"] * 100 for r in ni_res if r["requested_ctx"] == 2048), None) if ni_res else None,
@@ -966,17 +1015,17 @@ def plot_overview_figures(
     for axis, col in axis_colors.items():
         ax.scatter([], [], color=col, label=f"Axis: {axis}", s=80)
     if omitted:
-        note_lbl = "Excluded (WP-3 collapse)" if use_v2 else "Pending 32K HW Sweep"
+        note_lbl = "Omitted @ 32K (OOM / Failed)" if use_v2 else "Pending 32K HW Sweep"
         ax.text(
             0.99,
-            0.02,
+            0.29,
             f"{note_lbl}: {', '.join(omitted)}",
             transform=ax.transAxes,
             ha="right",
             va="bottom",
             fontsize=8,
-            color="#666666",
-            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#f8f9fa", "edgecolor": "#cccccc"},
+            color="#b02a37",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#fff5f5", "edgecolor": "#f1aeb5"},
         )
     if use_v2:
         ax.set_title("WP-3 Pareto Trade-Off: 32K Peak VRAM vs. LongMemEval Semantic Accuracy")
@@ -987,7 +1036,7 @@ def plot_overview_figures(
         ax.set_xlabel("Peak Allocated VRAM at 32K (MB) — Lower is Better")
         ax.set_ylabel("Raw Substring LongMemEval Passes (out of 99; collapse-only)*")
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8.5, loc="lower left")
+    ax.legend(fontsize=8.5, loc="lower right")
     fig.tight_layout()
     fig.savefig(OVERVIEW_FIG_DIR / "pareto_vram_vs_quality.png")
     plt.close(fig)
@@ -995,6 +1044,7 @@ def plot_overview_figures(
     # Sorted Decode TPOT horizontal bar chart (ascending: fastest at top)
     fig, ax = plt.subplots(figsize=(8.8, 5.2), dpi=150)
     valid = sorted([s for s in summaries if s["tpot_32k"] is not None], key=lambda s: s["tpot_32k"])
+    omitted_tpot = [s["name"] for s in summaries if s["tpot_32k"] is None]
     names = [s["name"] for s in valid]
     tpots = [s["tpot_32k"] for s in valid]
     cols = [axis_colors.get(s["primary_axis"], "#333333") for s in valid]
@@ -1012,6 +1062,18 @@ def plot_overview_figures(
     ax.set_title("WP-3 Decode Latency at 32K Context (Ranked Fastest → Slowest)")
     ax.grid(True, axis="x", alpha=0.3)
     ax.legend(fontsize=8.5, loc="lower right")
+    if omitted_tpot:
+        ax.text(
+            0.99,
+            0.14,
+            f"Omitted @ 32K (OOM / Failed): {', '.join(omitted_tpot)}",
+            transform=ax.transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=8,
+            color="#b02a37",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#fff5f5", "edgecolor": "#f1aeb5"},
+        )
     fig.tight_layout()
     fig.savefig(OVERVIEW_FIG_DIR / "tpot_overview_32k.png")
     plt.close(fig)
@@ -1154,16 +1216,18 @@ def format_dynamic_spotlight(s: dict[str, Any], tech: dict[str, Any], b32: dict[
     upside_parts: list[str] = []
     caveat_parts: list[str] = []
 
-    if s["vram_32k"] is not None:
+    if s["vram_32k"] is not None and s["vram_32k"] > 0:
         vram_pct = (s["vram_32k"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
         if vram_pct < -5.0:
             upside_parts.append(f"**{abs(vram_pct):.1f}% lower 32K VRAM** ({s['vram_32k']:.0f} MB)")
         elif vram_pct > 5.0:
             caveat_parts.append(f"**+{vram_pct:.1f}% higher 32K VRAM** ({s['vram_32k']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)")
+    elif s.get("hw_32k_failure"):
+        caveat_parts.append(f"32K hardware sweep failed ({s['hw_32k_failure']})")
     else:
         caveat_parts.append("32K hardware sweep is pending")
 
-    if s["tpot_32k"] is not None:
+    if s["tpot_32k"] is not None and s["tpot_32k"] > 0:
         ratio = s["tpot_32k"] / b32["tpot_mean_ms"]
         if ratio <= 1.05:
             upside_parts.append(f"**{s['tpot_32k']:.1f} ms/tok** decode TPOT ({1/ratio:.2f}× baseline speed)")
@@ -1258,10 +1322,11 @@ def write_executive_report(
                 lm_str = f"{s['lm_pass']}/{s['lm_tot']}* *(collapse)*"
         else:
             lm_str = "—"
+        hw_fallback = "— *(Failed/OOM)*" if s.get("hw_32k_failure") else "Pending"
         lines.append(
             f"| {s['wp']} | **{s['name']}** | `{s['primary_axis']}` | "
-            f"{fmt_num(s['vram_32k'], '.0f', 'Pending')} | {fmt_num(s['tpot_32k'], '.1f', 'Pending')} | "
-            f"{fmt_num(s['rss_32k'], '.0f', 'Pending')} | {fmt_num(s['memcpy_32k'], '.0f', 'Pending')} | "
+            f"{fmt_num(s['vram_32k'], '.0f', hw_fallback)} | {fmt_num(s['tpot_32k'], '.1f', hw_fallback)} | "
+            f"{fmt_num(s['rss_32k'], '.0f', hw_fallback)} | {fmt_num(s['memcpy_32k'], '.0f', hw_fallback)} | "
             f"{fmt_num(s['pg_kl'], '.2f')} | {fmt_num(s['lm_kl'], '.2f')} | "
             f"{niah_str} | {lm_str} | {s['lm_reg'] if s['lm_reg'] is not None else '—'} | "
             f"[Profile](wp3_profiles/{s['id']}.md) |"
@@ -1297,6 +1362,17 @@ def write_executive_report(
     ]
     best_struct = min(niah_perfect_struct, key=lambda x: x["tpot_32k"]) if niah_perfect_struct else completed_hw[0]
 
+    omitted_32k_notes = [
+        f"**{s['name']}** (failed at {', '.join(str(c) for c, _ in s['hw_failed'])}: {s['hw_32k_failure']})"
+        for s in summaries
+        if s.get("hw_32k_failure")
+    ]
+    omitted_caption = (
+        [f"> **Note on Missing 32K Results:** {'; '.join(omitted_32k_notes)}. Omitted from 32K charts rather than plotted as `0`.", ""]
+        if omitted_32k_notes
+        else []
+    )
+
     lines.extend([
         "---",
         "",
@@ -1304,8 +1380,10 @@ def write_executive_report(
         "",
         "![WP-3 Pareto Trade-Off](figures/wp3/overview/pareto_vram_vs_quality.png)",
         "",
+        *omitted_caption,
         "![WP-3 Decode Latency Overview](figures/wp3/overview/tpot_overview_32k.png)",
         "",
+        *omitted_caption,
         *(["![WP-3 LongMemEval Ranking](figures/wp3/overview/longmem_overview.png)", "", "![WP-3 Per-Question Outcome Matrix](figures/wp3/overview/longmem_question_heatmap.png)", ""] if use_v2 else []),
         "---",
         "",
@@ -1318,9 +1396,9 @@ def write_executive_report(
         f"`{best_struct['name']}` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **{best_struct['vram_32k']:.0f} MB** 32K VRAM "
         f"and **{best_struct['tpot_32k']:.1f} ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization "
         f"as the safest *Structural* baseline for WP-4.",
-        "3. **Spatial Offloading Must Control PCIe & Auxiliary Buffer Overhead:** "
-        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve 100% NIAH at 2K/4K, "
-        "but high PCIe transfer volume or auxiliary prefetch buffers can erode VRAM or TPOT gains if left uncoordinated.",
+        "3. **Spatial Offloading Must Control PCIe & Host Memory Overhead:** "
+        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve **100% NIAH** at 2K/4K, "
+        "but high PCIe transfer volume or full CPU host backing buffers can erode TPOT gains or hit the 32 GiB host memory ceiling at 32K (`ArkVale`, `InfiniGen`).",
         "",
     ])
 

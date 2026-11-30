@@ -340,6 +340,11 @@ def run_benchmark(
 
         finally:
             del llm
+            if hasattr(technique, "teardown"):
+                try:
+                    technique.teardown()
+                except Exception:
+                    pass
             reset_gpu_memory()
 
         entries.append(entry)

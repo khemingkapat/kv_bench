@@ -2,8 +2,8 @@
 #SBATCH --job-name=kv_bench
 #SBATCH --output=slurm-%j.log
 #SBATCH --partition=gpu4090
+#SBATCH --nodelist=gpu06.slurm.cpe.kmutt.ac.th
 #SBATCH --gres=gpu:rtx4090:1
-#SBATCH --exclude=gpu01.slurm.cpe.kmutt.ac.th
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=08:00:00

@@ -20,6 +20,7 @@ from src.techniques.qserve_kv4 import (
     compute_gqa_qserve_attention,
     compute_smooth_attention_scales,
     dequantize_kv_int4,
+    dequantize_kv_uint4,
     pack_int4,
     quantize_kv_int4,
     unpack_int4,
@@ -397,7 +398,8 @@ class TestQServeKV4GateC(unittest.TestCase):
 
                     p_view = layer.k_packed_buf[:, :, : layer.total_tokens_seen, :]
                     s_view = layer.k_scales_buf[:, :, : layer.total_tokens_seen, :, :]
-                    ref = dequantize_kv_int4(p_view, s_view, original_dtype=dtype, group_size=32)
+                    m_view = layer.k_mins_buf[:, :, : layer.total_tokens_seen, :, :]
+                    ref = dequantize_kv_uint4(p_view, s_view, m_view, original_dtype=dtype, group_size=32)
                     if layer.smooth_k is not None:
                         ref = (ref * layer.smooth_k).to(dtype)
 

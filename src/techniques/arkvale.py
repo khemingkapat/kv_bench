@@ -34,6 +34,9 @@ def _install_pytorch_arkvale_hooks() -> None:
     orig_sdpa = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
     if orig_sdpa is None:
         return
+    if getattr(orig_sdpa, "_is_arkvale_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
 
     _ORIG_SDPA = orig_sdpa
 
@@ -51,6 +54,7 @@ def _install_pytorch_arkvale_hooks() -> None:
 
         return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
 
+    arkvale_sdpa_attention_forward._is_arkvale_sdpa_wrapper = True  # type: ignore[attr-defined]
     ALL_ATTENTION_FUNCTIONS.register("sdpa", arkvale_sdpa_attention_forward)
     _PYTORCH_HOOKS_INSTALLED = True
 
@@ -63,7 +67,9 @@ def _uninstall_pytorch_arkvale_hooks() -> None:
     try:
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-        ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        cur_sdpa = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(cur_sdpa, "_is_arkvale_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
         _PYTORCH_HOOKS_INSTALLED = False
         _ORIG_SDPA = None
     except ImportError:
@@ -261,7 +267,7 @@ class ArkValeTechnique(Technique):
     def __init__(
         self,
         page_size: int = 16,
-        active_pages_budget: int = 16,
+        active_pages_budget: int = 128,
         exempt_early_layers: int = 2,
         block_size: int = 16,
     ):
@@ -316,6 +322,10 @@ class ArkValeTechnique(Technique):
         self._accum_recalled_pages = getattr(self, "_accum_recalled_pages", 0) + int(
             getattr(cache, "total_recalled_pages", 0)
         )
+
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_arkvale_hooks()
 
     def extra_metrics(self, llm, workload_output) -> dict[str, Any]:
         del llm, workload_output

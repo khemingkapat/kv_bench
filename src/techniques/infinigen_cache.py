@@ -52,6 +52,7 @@ def compute_speculative_block_mask(
     alpha: float = 4.0,
     block_size: int = 16,
     max_budget_ratio: float = 0.35,
+    head_dim: int | None = None,
 ) -> tuple[torch.Tensor, list[int], float]:
     """Calculate speculative attention scores against proxy keys and determine prefetched block indices.
 
@@ -61,6 +62,7 @@ def compute_speculative_block_mask(
         alpha: Softmax exponential drop threshold (default 4.0).
         block_size: Paged block token count (default 16).
         max_budget_ratio: Safety cap for maximum prefetched block ratio (default 35%).
+        head_dim: Original head dimension for scaling (default None uses head_dim or d_proxy).
 
     Returns:
         token_mask: Boolean tensor [B, N_kv, S] of selected tokens.
@@ -76,9 +78,10 @@ def compute_speculative_block_mask(
     group_size = max(1, num_q // num_kv)
 
     # Compute speculative attention dot-products
+    scale_dim = head_dim if head_dim is not None else d_proxy
     q_grouped = query.view(batch, num_kv, group_size, 1, d_proxy)
     k_exp = proxy_keys.unsqueeze(2)  # [batch, num_kv, 1, seq_len, d_proxy]
-    raw_scores = (q_grouped.float() * k_exp.float()).sum(dim=-1) * (d_proxy ** -0.5)
+    raw_scores = (q_grouped.float() * k_exp.float()).sum(dim=-1) * (scale_dim ** -0.5)
 
     # GQA Pooling: Max-pool across grouped query heads to determine shared KV demand
     scores_kv = raw_scores.max(dim=2).values.squeeze(-2)  # [batch, num_kv, seq_len]
@@ -181,6 +184,17 @@ class InfiniGenLayer(DynamicLayer):
         self.total_prefetched_blocks: int = 0
         self.total_omitted_blocks: int = 0
 
+        self._gpu_prefill_k: torch.Tensor | None = None
+        self._gpu_prefill_v: torch.Tensor | None = None
+        self._rot_from_q_proj: bool = False
+        self._gpu_block_k: torch.Tensor | None = None
+        self._gpu_block_v: torch.Tensor | None = None
+        self._block_to_slot: dict[int, int] = {}
+        self._lru_blocks: list[int] = []
+        self._max_gpu_slots: int = 0
+        self._copy_stream: Any = None
+        self._copy_event: Any = None
+
     @property
     def cpu_keys(self) -> torch.Tensor | None:
         if self.total_tokens_seen == 0 or self.cpu_k_buf is None:
@@ -273,16 +287,22 @@ class InfiniGenLayer(DynamicLayer):
             new_capacity = max(((required_capacity + 2047) // 2048) * 2048, self.capacity)
 
         pin = torch.cuda.is_available()
+        pin_backing = pin and new_capacity <= 4096
 
         def _grow_cpu(old_buf: torch.Tensor | None, valid_len: int) -> torch.Tensor:
-            buf = torch.empty((batch_size, num_kv, new_capacity, head_dim), dtype=target_dtype, device="cpu", pin_memory=pin)
+            buf = torch.empty((batch_size, num_kv, new_capacity, head_dim), dtype=target_dtype, device="cpu", pin_memory=pin_backing)
             if old_buf is not None and valid_len > 0:
                 buf[:, :, :valid_len, :].copy_(old_buf[:, :, :valid_len, :])
             return buf
 
         t = self.total_tokens_seen
-        self.cpu_k_buf = _grow_cpu(self.cpu_k_buf, t)
-        self.cpu_v_buf = _grow_cpu(self.cpu_v_buf, t)
+        old_k, old_v = self.cpu_k_buf, self.cpu_v_buf
+        self.cpu_k_buf = None
+        self.cpu_v_buf = None
+        self.cpu_k_buf = _grow_cpu(old_k, t)
+        del old_k
+        self.cpu_v_buf = _grow_cpu(old_v, t)
+        del old_v
 
         if getattr(self, "staging_cpu_k", None) is None:
             init_stage = min(new_capacity, 1024)
@@ -295,12 +315,125 @@ class InfiniGenLayer(DynamicLayer):
         self.proxy_k_buf = new_proxy_k
         self.capacity = new_capacity
 
+    def calibrate_skew_from_q_proj(
+        self,
+        q_proj: Any,
+        key_states: torch.Tensor,
+        query_states: torch.Tensor,
+    ) -> None:
+        """Select dominant RoPE-aligned channels via post-RoPE query/key interaction energy."""
+        if self._rot_from_q_proj:
+            return
+        head_dim = key_states.shape[-1]
+        device = key_states.device
+        dtype = key_states.dtype
+        try:
+            gqa = max(1, query_states.shape[1] // key_states.shape[1])
+            q_abs = query_states.detach().float().abs().mean(dim=(0, 2))  # [N_q, D]
+            q_grouped = q_abs.view(key_states.shape[1], gqa, head_dim).max(dim=1).values  # [N_kv, D]
+            k_abs = key_states.detach().float().abs().mean(dim=(0, 2))  # [N_kv, D]
+            channel_score = (q_grouped * k_abs).sum(dim=0)  # [D]
+            col_order = torch.argsort(channel_score, descending=True)
+            eye = torch.eye(head_dim, device=device, dtype=dtype)
+            self.rotation_matrix = eye[:, col_order].contiguous()
+            self.d_proxy = max(1, int(head_dim * self.k_proxy_ratio))
+            if self.proxy_k_buf is not None and self.cpu_k_buf is not None and self.total_tokens_seen > 0:
+                t = self.total_tokens_seen
+                k_src = self._gpu_prefill_k if self._gpu_prefill_k is not None else self.cpu_k_buf[:, :, :t, :].to(device)
+                k_rot = torch.matmul(k_src, self.rotation_matrix)
+                self.proxy_k_buf[:, :, :t, :].copy_(k_rot[..., : self.d_proxy])
+        except Exception:
+            pass
+        self._rot_from_q_proj = True
+
+    def _ensure_gpu_block_cache(
+        self, batch_size: int, num_kv: int, head_dim: int, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        total_blocks = max(1, math.ceil(self.total_tokens_seen / self.block_size))
+        needed_slots = max(4, min(total_blocks, int(math.ceil(total_blocks * self.max_budget_ratio)) + 4))
+        if (
+            self._gpu_block_k is not None
+            and self._max_gpu_slots >= needed_slots
+            and self._gpu_block_k.device == device
+            and self._gpu_block_k.dtype == dtype
+        ):
+            return
+        self._max_gpu_slots = max(needed_slots, self._max_gpu_slots)
+        self._gpu_block_k = torch.empty(
+            (batch_size, num_kv, self._max_gpu_slots, self.block_size, head_dim),
+            dtype=dtype,
+            device=device,
+        )
+        self._gpu_block_v = torch.empty_like(self._gpu_block_k)
+        self._block_to_slot.clear()
+        self._lru_blocks.clear()
+        if torch.cuda.is_available() and device.type == "cuda" and self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream(device=device)
+
+    def _stage_blocks_to_gpu(
+        self, block_ids: list[int], device: torch.device, dtype: torch.dtype, async_copy: bool = False
+    ) -> int:
+        """Copy only cache-miss blocks from pinned CPU RAM into reusable GPU block slots."""
+        if self.cpu_k_buf is None or self.cpu_v_buf is None or not block_ids:
+            return 0
+        batch_size, num_kv, _, head_dim = self.cpu_k_buf.shape
+        self._ensure_gpu_block_cache(batch_size, num_kv, head_dim, device, dtype)
+        assert self._gpu_block_k is not None and self._gpu_block_v is not None
+
+        misses = [b for b in block_ids if b not in self._block_to_slot]
+        # Touch hits in LRU
+        for b in block_ids:
+            if b in self._block_to_slot:
+                if b in self._lru_blocks:
+                    self._lru_blocks.remove(b)
+                self._lru_blocks.append(b)
+
+        if not misses:
+            return 0
+
+        bytes_copied = 0
+        use_stream = async_copy and self._copy_stream is not None and device.type == "cuda"
+        if use_stream:
+            self._copy_stream.wait_stream(torch.cuda.current_stream(device))
+        ctx = torch.cuda.stream(self._copy_stream) if use_stream else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            for b in misses:
+                if len(self._block_to_slot) < self._max_gpu_slots:
+                    slot = len(self._block_to_slot)
+                else:
+                    evict_b = self._lru_blocks.pop(0)
+                    slot = self._block_to_slot.pop(evict_b)
+                b_start = b * self.block_size
+                b_end = min(self.total_tokens_seen, (b + 1) * self.block_size)
+                length = b_end - b_start
+                if length <= 0:
+                    continue
+                self._gpu_block_k[:, :, slot, :length, :].copy_(
+                    self.cpu_k_buf[:, :, b_start:b_end, :], non_blocking=True
+                )
+                self._gpu_block_v[:, :, slot, :length, :].copy_(
+                    self.cpu_v_buf[:, :, b_start:b_end, :], non_blocking=True
+                )
+                self._block_to_slot[b] = slot
+                self._lru_blocks.append(b)
+                bytes_copied += 2 * batch_size * num_kv * length * head_dim * self.cpu_k_buf.element_size()
+            if use_stream:
+                self._copy_event = torch.cuda.Event()
+                self._copy_event.record(self._copy_stream)
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
+        return bytes_copied
+
     def resolve_active_kv(self, query_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score GPU proxy keys with true query_states and gather only selected blocks from CPU."""
+        """Score GPU proxy keys with true query_states and gather only cache-miss blocks from CPU."""
         assert self.cpu_k_buf is not None and self.cpu_v_buf is not None and self.proxy_k_buf is not None
         assert self.rotation_matrix is not None
 
         target_device = query_states.device
+        target_dtype = query_states.dtype
         q_rot = torch.matmul(query_states, self.rotation_matrix)
         q_proxy = q_rot[..., : self.d_proxy]
 
@@ -311,6 +444,7 @@ class InfiniGenLayer(DynamicLayer):
             alpha=self.alpha_threshold,
             block_size=self.block_size,
             max_budget_ratio=self.max_budget_ratio,
+            head_dim=query_states.shape[-1],
         )
 
         total_blocks = math.ceil(self.total_tokens_seen / self.block_size)
@@ -318,24 +452,55 @@ class InfiniGenLayer(DynamicLayer):
         recent_block = total_blocks - 1
         all_blocks_to_fetch = sorted(set(prefetched_blocks) | {sink_block, recent_block})
 
-        fetch_indices: list[int] = []
-        for b in all_blocks_to_fetch:
-            b_start = b * self.block_size
-            b_end = min(self.total_tokens_seen, (b + 1) * self.block_size)
-            fetch_indices.extend(range(b_start, b_end))
+        if self._copy_event is not None and target_device.type == "cuda":
+            torch.cuda.current_stream(target_device).wait_event(self._copy_event)
+            self._copy_event = None
 
-        idx_cpu = torch.tensor(fetch_indices, dtype=torch.long)
-        k_fetched = torch.index_select(self.cpu_k_buf, dim=2, index=idx_cpu).to(target_device, non_blocking=True)
-        v_fetched = torch.index_select(self.cpu_v_buf, dim=2, index=idx_cpu).to(target_device, non_blocking=True)
-
-        bytes_in = (k_fetched.nelement() + v_fetched.nelement()) * k_fetched.element_size()
+        bytes_in = self._stage_blocks_to_gpu(all_blocks_to_fetch, target_device, target_dtype, async_copy=False)
         self.total_bytes_transferred_pcie += bytes_in
         self.total_prefetched_blocks += len(all_blocks_to_fetch)
         self.total_omitted_blocks += max(0, total_blocks - len(all_blocks_to_fetch))
 
+        assert self._gpu_block_k is not None and self._gpu_block_v is not None
+        k_parts: list[torch.Tensor] = []
+        v_parts: list[torch.Tensor] = []
+        for b in all_blocks_to_fetch:
+            slot = self._block_to_slot[b]
+            b_start = b * self.block_size
+            b_end = min(self.total_tokens_seen, (b + 1) * self.block_size)
+            length = b_end - b_start
+            k_parts.append(self._gpu_block_k[:, :, slot, :length, :])
+            v_parts.append(self._gpu_block_v[:, :, slot, :length, :])
+
+        k_fetched = torch.cat(k_parts, dim=2)
+        v_fetched = torch.cat(v_parts, dim=2)
+
         self.gpu_keys = k_fetched
         self.gpu_values = v_fetched
         return k_fetched, v_fetched
+
+    def speculative_prefetch(self, query: torch.Tensor) -> list[int]:
+        """Speculatively score proxy keys and asynchronously prefetch delta blocks into GPU cache."""
+        if self.proxy_k_buf is None or self.total_tokens_seen == 0:
+            return []
+        target_device = query.device
+        head_dim = query.shape[-1]
+        rot = self._ensure_rotation_matrix(head_dim, target_device, query.dtype)
+        q_rot = torch.matmul(query, rot)
+        q_proxy = q_rot[..., : self.d_proxy]
+        active_proxy = self.proxy_k_buf[:, :, : self.total_tokens_seen, :]
+        _, prefetched_blocks, _ = compute_speculative_block_mask(
+            query=q_proxy,
+            proxy_keys=active_proxy,
+            alpha=self.alpha_threshold,
+            block_size=self.block_size,
+            max_budget_ratio=self.max_budget_ratio,
+            head_dim=query.shape[-1],
+        )
+        if prefetched_blocks and self.cpu_k_buf is not None:
+            bytes_in = self._stage_blocks_to_gpu(prefetched_blocks, target_device, query.dtype, async_copy=True)
+            self.total_bytes_transferred_pcie += bytes_in
+        return prefetched_blocks
 
     def update(
         self,
@@ -367,10 +532,22 @@ class InfiniGenLayer(DynamicLayer):
         assert self.proxy_k_buf is not None
         self.proxy_k_buf[:, :, curr : curr + new_tokens, :].copy_(k_proxy_slice)
 
-        # Write to pinned Host CPU DRAM
+        # Write to Host CPU DRAM
         assert self.cpu_k_buf is not None and self.cpu_v_buf is not None
-        self.cpu_k_buf[:, :, curr : curr + new_tokens, :].copy_(key_states, non_blocking=True)
-        self.cpu_v_buf[:, :, curr : curr + new_tokens, :].copy_(value_states, non_blocking=True)
+        nb = self.cpu_k_buf.is_pinned()
+        self.cpu_k_buf[:, :, curr : curr + new_tokens, :].copy_(key_states, non_blocking=nb)
+        self.cpu_v_buf[:, :, curr : curr + new_tokens, :].copy_(value_states, non_blocking=nb)
+
+        if new_tokens > 1:
+            self._block_to_slot.clear()
+            self._lru_blocks.clear()
+        elif self._gpu_block_k is not None and self._gpu_block_v is not None:
+            tail_block = curr // self.block_size
+            if tail_block in self._block_to_slot:
+                slot = self._block_to_slot[tail_block]
+                offset = curr % self.block_size
+                self._gpu_block_k[:, :, slot, offset : offset + 1, :].copy_(key_states)
+                self._gpu_block_v[:, :, slot, offset : offset + 1, :].copy_(value_states)
 
         self.total_tokens_seen += new_tokens
 
@@ -378,6 +555,8 @@ class InfiniGenLayer(DynamicLayer):
         self.total_bytes_transferred_pcie += bytes_offload
 
         if new_tokens == 1 and self.total_tokens_seen > self.block_size:
+            self._gpu_prefill_k = None
+            self._gpu_prefill_v = None
             from src.techniques.infinigen import _ACTIVE_INFINIGEN_CONFIG
 
             if _ACTIVE_INFINIGEN_CONFIG.get("enabled", False):
@@ -387,20 +566,25 @@ class InfiniGenLayer(DynamicLayer):
                 return key_states, value_states
             return self.resolve_active_kv(key_states)
 
-        # Prefill or small sequences: return transient GPU view without pinning 32K tensors on self
+        # Prefill or small sequences: keep transient GPU prefill buffer to avoid O(chunks^2) H2D bounce
         self.gpu_keys = None
         self.gpu_values = None
-        if curr == 0:
-            return key_states, value_states
-        k_out = self.cpu_k_buf[:, :, : self.total_tokens_seen, :].to(target_device, non_blocking=True)
-        v_out = self.cpu_v_buf[:, :, : self.total_tokens_seen, :].to(target_device, non_blocking=True)
-        return k_out, v_out
+        if self._gpu_prefill_k is None:
+            self._gpu_prefill_k = key_states
+            self._gpu_prefill_v = value_states
+        else:
+            self._gpu_prefill_k = torch.cat([self._gpu_prefill_k, key_states], dim=-2)
+            self._gpu_prefill_v = torch.cat([self._gpu_prefill_v, value_states], dim=-2)
+        return self._gpu_prefill_k, self._gpu_prefill_v
 
     def get_seq_length(self) -> int:
         return self.total_tokens_seen
 
     def get_max_length(self) -> int:
         return self.total_tokens_seen + 8192
+
+    def prune(self) -> None:
+        pass
 
     def reset(self) -> None:
         self.total_tokens_seen = 0
@@ -411,6 +595,15 @@ class InfiniGenLayer(DynamicLayer):
         self.proxy_k_buf = None
         self.gpu_keys = None
         self.gpu_values = None
+        self._gpu_prefill_k = None
+        self._gpu_prefill_v = None
+        self._rot_from_q_proj = False
+        self._gpu_block_k = None
+        self._gpu_block_v = None
+        self._block_to_slot.clear()
+        self._lru_blocks.clear()
+        self._max_gpu_slots = 0
+        self._copy_event = None
         self.rotation_matrix = None
         self.capacity = 0
         self.total_bytes_transferred_pcie = 0
@@ -437,6 +630,8 @@ class InfiniGenCache(Cache):
         self.block_size = int(block_size)
         self.max_budget_ratio = float(max_budget_ratio)
         self.gpu_sink_tokens = int(gpu_sink_tokens)
+        self.hook_handles: list[Any] = []
+        self._hooked_modules: set[int] = set()
 
         super().__init__(
             layer_class_to_replicate=lambda: InfiniGenLayer(
@@ -460,6 +655,80 @@ class InfiniGenCache(Cache):
     @property
     def total_omitted_blocks(self) -> int:
         return sum(getattr(layer, "total_omitted_blocks", 0) for layer in self.layers)
+
+    def install_speculative_hooks(self, model: Any) -> None:
+        """Register speculative forward pre-hooks on model/attention layers for layer-ahead prefetching."""
+        layers = getattr(model, "layers", [])
+        if len(layers) > 1:
+            for idx, layer_mod in enumerate(layers[1:], start=1):
+                if id(layer_mod) in self._hooked_modules:
+                    continue
+                self._hooked_modules.add(id(layer_mod))
+
+                def _make_pre_hook(target_layer_idx: int):
+                    def _speculative_pre_hook(module: Any, args: Any, kwargs: Any = None) -> None:
+                        if target_layer_idx >= len(self.layers):
+                            return
+                        cache_layer = self.layers[target_layer_idx]
+                        if not (getattr(cache_layer, "is_initialized", False) and cache_layer.total_tokens_seen > cache_layer.block_size):
+                            return
+                        x = args[0] if (isinstance(args, tuple) and len(args) > 0) else (kwargs.get("hidden_states") if isinstance(kwargs, dict) else args)
+                        if not isinstance(x, torch.Tensor) or x.ndim < 2:
+                            return
+                        q_proj = getattr(module, "q_proj", None)
+                        if q_proj is not None and callable(q_proj):
+                            h_last = x[..., -1:, :]
+                            q_lin = q_proj(h_last)
+                            hd = cache_layer.rotation_matrix.shape[0] if cache_layer.rotation_matrix is not None else q_lin.shape[-1]
+                            num_q = max(1, q_lin.shape[-1] // hd)
+                            q_spec = q_lin.view(q_lin.shape[0], 1, num_q, hd).transpose(1, 2)
+                            cache_layer.speculative_prefetch(q_spec)
+                    return _speculative_pre_hook
+
+                handle = layer_mod.register_forward_pre_hook(_make_pre_hook(idx), with_kwargs=True)
+                self.hook_handles.append(handle)
+
+    def ensure_attention_pre_hook(self, attn_module: Any, layer_idx: int) -> None:
+        """Lazy-register speculative pre-hook directly on an attention module during live execution."""
+        if id(attn_module) in self._hooked_modules:
+            return
+        q_proj = getattr(attn_module, "q_proj", None)
+        if q_proj is None:
+            return
+        self._hooked_modules.add(id(attn_module))
+
+        def _attn_pre_hook(module: Any, args: Any, kwargs: Any = None) -> None:
+            if layer_idx >= len(self.layers):
+                return
+            cache_layer = self.layers[layer_idx]
+            if not (getattr(cache_layer, "is_initialized", False) and cache_layer.total_tokens_seen > cache_layer.block_size):
+                return
+            x = args[0] if (isinstance(args, tuple) and len(args) > 0) else (kwargs.get("hidden_states") if isinstance(kwargs, dict) else args)
+            if not isinstance(x, torch.Tensor) or x.ndim < 2:
+                return
+            h_last = x[..., -1:, :]
+            q_lin = module.q_proj(h_last)
+            hd = cache_layer.rotation_matrix.shape[0] if cache_layer.rotation_matrix is not None else q_lin.shape[-1]
+            num_q = max(1, q_lin.shape[-1] // hd)
+            q_spec = q_lin.view(q_lin.shape[0], 1, num_q, hd).transpose(1, 2)
+            cache_layer.speculative_prefetch(q_spec)
+
+        handle = attn_module.register_forward_pre_hook(_attn_pre_hook, with_kwargs=True)
+        self.hook_handles.append(handle)
+
+    def reset(self) -> None:
+        """Cleanly unregister forward pre-hooks and reset layers."""
+        for handle in self.hook_handles:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+        self.hook_handles.clear()
+        self._hooked_modules.clear()
+        for layer in self.layers:
+            if hasattr(layer, "reset"):
+                layer.reset()
+        super().reset()
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         if layer_idx >= len(self.layers):

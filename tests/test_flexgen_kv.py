@@ -34,7 +34,7 @@ class TestFlexGenKVTechnique(unittest.TestCase):
         self.assertEqual(technique.block_size, 16)
         self.assertTrue(technique.quantize_kv)
         self.assertEqual(technique.group_size, 64)
-        self.assertFalse(technique.cpu_delegation)
+        self.assertTrue(technique.cpu_delegation)
         self.assertEqual(technique.swap_space_gb, 4)
         self.assertEqual(technique.kv_cache_dtype, "fp8")
 
@@ -177,7 +177,7 @@ class TestFlexGenKVTechnique(unittest.TestCase):
         self.assertEqual(layer.total_bytes_transferred_pcie, 0)
 
     def test_flexgen_layer_offloading_and_reconstruction(self):
-        layer = FlexGenKVLayer(gpu_cache_tokens=8, quantize_kv=True, group_size=64)
+        layer = FlexGenKVLayer(gpu_cache_tokens=8, quantize_kv=True, group_size=64, cpu_delegation=False)
 
         # Step 1: 6 tokens
         k1 = torch.randn(1, 2, 6, 128, dtype=torch.bfloat16)

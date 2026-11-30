@@ -87,6 +87,12 @@ def compute_smooth_attention_scales(
     # Calculate optimal migration scale s: (num_kv_heads, head_dim)
     scale = (k_abs_max.pow(alpha) / q_abs_max_grouped.pow(1.0 - alpha)).clamp(min=1e-3, max=1e3)
 
+    # RoPE Channel Pairing: pair channel i with channel i + head_dim // 2 so scaling commutes with RoPE
+    if head_dim % 2 == 0:
+        d_half = head_dim // 2
+        scale_rope = torch.maximum(scale[:, :d_half], scale[:, d_half:])
+        scale = torch.cat([scale_rope, scale_rope], dim=-1)
+
     # Reshape scale for broadcasting with key: (1, num_kv_heads, 1, head_dim)
     s_k = scale.unsqueeze(0).unsqueeze(2)
 
@@ -97,6 +103,98 @@ def compute_smooth_attention_scales(
     q_smooth = (query * s_q).to(query.dtype)
 
     return q_smooth, k_smooth
+
+
+def pack_uint4(uint4_tensor: "torch.Tensor") -> "torch.Tensor":
+    """Pack unsigned UINT4 values in range [0, 15] into unsigned UINT8 bytes."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for pack_uint4")
+    if uint4_tensor.size(-1) % 2 != 0:
+        raise ValueError(f"Last dimension must be even for UINT4 packing, got {uint4_tensor.size(-1)}")
+    u4 = uint4_tensor.clamp(0, 15).to(torch.uint8)
+    low_nibble = u4[..., 0::2]
+    high_nibble = u4[..., 1::2]
+    return low_nibble | (high_nibble << 4)
+
+
+def unpack_uint4(packed_tensor: "torch.Tensor", original_dim: int) -> "torch.Tensor":
+    """Unpack UINT8 bytes into unsigned UINT4 values in range [0, 15]."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for unpack_uint4")
+    if packed_tensor.ndim < 1:
+        raise ValueError(f"packed_tensor must have at least 1 dimension, got {packed_tensor.ndim}")
+    if packed_tensor.dtype != torch.uint8:
+        raise ValueError(f"packed_tensor must have dtype torch.uint8, got {packed_tensor.dtype}")
+    expected_dim = packed_tensor.size(-1) * 2
+    if original_dim != expected_dim:
+        raise ValueError(
+            f"original_dim ({original_dim}) must equal packed_tensor.size(-1) * 2 ({expected_dim})"
+        )
+    return (
+        torch.stack((packed_tensor & 0x0F, (packed_tensor >> 4) & 0x0F), dim=-1)
+        .reshape(*packed_tensor.shape[:-1], original_dim)
+        .to(torch.uint8)
+    )
+
+
+def quantize_kv_uint4(
+    tensor: "torch.Tensor",
+    group_size: int = 32,
+    eps: float = 1e-5,
+) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Quantize tensor along channel dimension to asymmetric 4-bit representation (UINT4 [0, 15]).
+
+    Returns:
+        Tuple of (packed_uint8_tensor, scales, mins).
+    """
+    if torch is None:
+        raise RuntimeError("PyTorch is required for quantize_kv_uint4")
+
+    head_dim = tensor.size(-1)
+    if head_dim % group_size != 0:
+        raise ValueError(
+            f"Trailing dimension ({head_dim}) must be divisible by group_size ({group_size})"
+        )
+
+    num_groups = head_dim // group_size
+    shape = list(tensor.shape)
+    grouped = tensor.reshape(*shape[:-1], num_groups, group_size)
+
+    x_min = grouped.amin(dim=-1, keepdim=True)
+    x_max = grouped.amax(dim=-1, keepdim=True)
+    scale = ((x_max - x_min) / 15.0).clamp(min=max(float(eps), 1.0001e-5))
+
+    q = torch.round((grouped - x_min) / scale).clamp(0, 15).to(torch.uint8)
+    q_flat = q.reshape(*shape)
+    packed = pack_uint4(q_flat)
+
+    return packed, scale, x_min
+
+
+def dequantize_kv_uint4(
+    packed_tensor: "torch.Tensor",
+    scales: "torch.Tensor",
+    mins: "torch.Tensor",
+    original_dtype: "torch.dtype | None" = None,
+    group_size: int = 32,
+) -> "torch.Tensor":
+    """Dequantize packed UINT4 tensor back to floating point representation using scales and mins."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for dequantize_kv_uint4")
+
+    if original_dtype is None:
+        original_dtype = scales.dtype
+
+    packed_dim = packed_tensor.size(-1)
+    original_dim = packed_dim * 2
+    unpacked = unpack_uint4(packed_tensor, original_dim=original_dim)
+
+    num_groups = original_dim // group_size
+    shape = list(unpacked.shape)
+    grouped = unpacked.reshape(*shape[:-1], num_groups, group_size).to(scales.dtype)
+
+    dequant = (grouped * scales + mins).to(original_dtype)
+    return dequant.reshape(*shape)
 
 
 def pack_int4(int4_tensor: "torch.Tensor") -> "torch.Tensor":
@@ -344,6 +442,62 @@ def compute_gqa_qserve_attention(
     return attn_output, attn_weights
 
 
+_PYTORCH_HOOKS_INSTALLED: bool = False
+_ORIG_SDPA: Any = None
+
+
+def _install_pytorch_qserve_hooks() -> None:
+    """Install lightweight SDPA wrapper for post-RoPE query SmoothAttention calibration."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if _PYTORCH_HOOKS_INSTALLED:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from src.techniques.qserve_cache import get_active_qserve_cache
+    except ImportError:
+        return
+
+    current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+    if current is None:
+        return
+    if getattr(current, "_is_qserve_sdpa_wrapper", False):
+        _PYTORCH_HOOKS_INSTALLED = True
+        return
+
+    _ORIG_SDPA = current
+
+    def qserve_sdpa_attention_forward(module, query, key, value, attention_mask=None, *args, **kwargs):
+        cache = get_active_qserve_cache()
+        if cache is not None and getattr(cache, "is_qserve", False):
+            layer_idx = getattr(module, "layer_idx", None)
+            if layer_idx is not None and 0 <= layer_idx < len(cache.layers):
+                layer = cache.layers[layer_idx]
+                if not getattr(layer, "_q_calibrated", False) and query.shape[-2] >= 1:
+                    layer.calibrate_smooth_with_query(query, key)
+                    key = layer.keys if layer.keys is not None else key
+        return _ORIG_SDPA(module, query, key, value, attention_mask, *args, **kwargs)
+
+    qserve_sdpa_attention_forward._is_qserve_sdpa_wrapper = True  # type: ignore[attr-defined]
+    ALL_ATTENTION_FUNCTIONS.register("sdpa", qserve_sdpa_attention_forward)
+    _PYTORCH_HOOKS_INSTALLED = True
+
+
+def _uninstall_pytorch_qserve_hooks() -> None:
+    """Restore original SDPA attention forward in transformers ALL_ATTENTION_FUNCTIONS."""
+    global _PYTORCH_HOOKS_INSTALLED, _ORIG_SDPA
+    if not _PYTORCH_HOOKS_INSTALLED or _ORIG_SDPA is None:
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        current = ALL_ATTENTION_FUNCTIONS.get_interface("sdpa", None)
+        if getattr(current, "_is_qserve_sdpa_wrapper", False):
+            ALL_ATTENTION_FUNCTIONS.register("sdpa", _ORIG_SDPA)
+        _PYTORCH_HOOKS_INSTALLED = False
+        _ORIG_SDPA = None
+    except ImportError:
+        pass
+
+
 @register("qserve_kv4")
 class QServeKV4Technique(Technique):
     """QServe KV4: SmoothAttention outlier suppression + 4-bit KV Cache quantization.
@@ -396,6 +550,7 @@ class QServeKV4Technique(Technique):
         )
 
     def setup(self) -> None:
+        _install_pytorch_qserve_hooks()
         self._sample_count = 0
         self._accum_quantized_bytes = 0
         if (
@@ -408,12 +563,18 @@ class QServeKV4Technique(Technique):
                 (1, 1, 1, self.group_size // 2), dtype=torch.uint8, device="cuda"
             )
             tiny_scales = torch.ones((1, 1, 1, 1, 1), dtype=torch.bfloat16, device="cuda")
-            dequantize_kv_int4(
+            tiny_mins = torch.zeros((1, 1, 1, 1, 1), dtype=torch.bfloat16, device="cuda")
+            dequantize_kv_uint4(
                 tiny_packed,
                 tiny_scales,
+                tiny_mins,
                 original_dtype=torch.bfloat16,
                 group_size=self.group_size,
             )
+
+    def teardown(self) -> None:
+        """Uninstall PyTorch hooks and restore default transformers attention function."""
+        _uninstall_pytorch_qserve_hooks()
 
     def on_sample_complete(self, cache: Any) -> None:
         if cache is None:

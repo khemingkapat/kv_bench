@@ -44,7 +44,7 @@ class CacheGenLayer(DynamicLayer):
         anchor_group_size: int = 10,
         shallow_bits: int = 8,
         mid_bits: int = 4,
-        deep_bits: int = 2,
+        deep_bits: int = 4,
     ):
         self._keys_fallback: torch.Tensor | None = None
         self._values_fallback: torch.Tensor | None = None
@@ -69,10 +69,12 @@ class CacheGenLayer(DynamicLayer):
         self.k_anchors_buf: torch.Tensor | None = None
         self.k_delta_q_buf: torch.Tensor | None = None
         self.k_delta_s_buf: torch.Tensor | None = None
+        self.k_delta_m_buf: torch.Tensor | None = None
 
         self.v_anchors_buf: torch.Tensor | None = None
         self.v_delta_q_buf: torch.Tensor | None = None
         self.v_delta_s_buf: torch.Tensor | None = None
+        self.v_delta_m_buf: torch.Tensor | None = None
 
         super().__init__()
 
@@ -94,23 +96,28 @@ class CacheGenLayer(DynamicLayer):
             return 2, head_dim // 4, torch.uint8
         return 8, head_dim, torch.int8
 
-    def _pack_quantized(self, deltas: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pack_quantized(self, deltas: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Quantize delta tensor to layer tier bitwidth and bit-pack along head_dim."""
         bits = self.effective_bits
+        if bits == 2:
+            d_min = deltas.amin(dim=-1, keepdim=True)
+            d_max = deltas.amax(dim=-1, keepdim=True)
+            scale = ((d_max - d_min) / 3.0).clamp(min=1e-5)
+            q = torch.round((deltas - d_min) / scale).clamp(0, 3).to(torch.int16)
+            u = q.to(torch.uint8).reshape(*deltas.shape[:-1], -1, 4)
+            packed = u[..., 0] | (u[..., 1] << 2) | (u[..., 2] << 4) | (u[..., 3] << 6)
+            return packed, scale.to(deltas.dtype), d_min.to(deltas.dtype)
+
         max_val = (1 << (bits - 1)) - 1
         min_val = -(1 << (bits - 1))
-        scale = deltas.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / float(max_val)
+        scale = deltas.abs().amax(dim=-1, keepdim=True).clamp(min=1e-5) / float(max_val)
         q = torch.round(deltas / scale).clamp(min_val, max_val)
 
         if self.pack_bits == 4:
             u = (q.to(torch.int16) + 8).to(torch.uint8).reshape(*deltas.shape[:-1], -1, 2)
             packed = u[..., 0] | (u[..., 1] << 4)
-            return packed, scale.to(deltas.dtype)
-        if self.pack_bits == 2:
-            u = (q.to(torch.int16) + 2).to(torch.uint8).reshape(*deltas.shape[:-1], -1, 4)
-            packed = u[..., 0] | (u[..., 1] << 2) | (u[..., 2] << 4) | (u[..., 3] << 6)
-            return packed, scale.to(deltas.dtype)
-        return q.to(torch.int8), scale.to(deltas.dtype)
+            return packed, scale.to(deltas.dtype), None
+        return q.to(torch.int8), scale.to(deltas.dtype), None
 
     def _unpack_quantized(self, packed: torch.Tensor) -> torch.Tensor:
         """Unpack stored delta integers directly into self.target_dtype."""
@@ -119,10 +126,10 @@ class CacheGenLayer(DynamicLayer):
             hi = ((packed >> 4) & 0x0F).to(torch.int16) - 8
             return torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], self.head_dim).to(self.target_dtype)
         if self.pack_bits == 2:
-            q0 = (packed & 0x03).to(torch.int16) - 2
-            q1 = ((packed >> 2) & 0x03).to(torch.int16) - 2
-            q2 = ((packed >> 4) & 0x03).to(torch.int16) - 2
-            q3 = ((packed >> 6) & 0x03).to(torch.int16) - 2
+            q0 = (packed & 0x03).to(torch.int16)
+            q1 = ((packed >> 2) & 0x03).to(torch.int16)
+            q2 = ((packed >> 4) & 0x03).to(torch.int16)
+            q3 = ((packed >> 6) & 0x03).to(torch.int16)
             return torch.stack((q0, q1, q2, q3), dim=-1).reshape(*packed.shape[:-1], self.head_dim).to(self.target_dtype)
         return packed.to(self.target_dtype)
 
@@ -138,13 +145,17 @@ class CacheGenLayer(DynamicLayer):
             anchors = self.k_anchors_buf[:, :, :num_groups, :]
             dq = self.k_delta_q_buf[:, :, :t, :]
             ds = self.k_delta_s_buf[:, :, :t, :]
+            dm = self.k_delta_m_buf[:, :, :t, :] if self.k_delta_m_buf is not None else None
         else:
             anchors = self.v_anchors_buf[:, :, :num_groups, :]
             dq = self.v_delta_q_buf[:, :, :t, :]
             ds = self.v_delta_s_buf[:, :, :t, :]
+            dm = self.v_delta_m_buf[:, :, :t, :] if self.v_delta_m_buf is not None else None
 
         recon = self._unpack_quantized(dq)
         recon.mul_(ds)
+        if dm is not None and self.effective_bits == 2:
+            recon.add_(dm)
 
         b, h, _, d = anchors.shape
         full_groups = t // g
@@ -220,6 +231,9 @@ class CacheGenLayer(DynamicLayer):
         self.k_anchors_buf = _grow_buf(self.k_anchors_buf, (batch_size, num_kv, new_group_cap, head_dim), target_dtype, g_used)
         self.k_delta_q_buf = _grow_buf(self.k_delta_q_buf, (batch_size, num_kv, new_capacity, q_cols), q_dtype, t)
         self.k_delta_s_buf = _grow_buf(self.k_delta_s_buf, (batch_size, num_kv, new_capacity, 1), target_dtype, t)
+        if self.effective_bits == 2:
+            self.k_delta_m_buf = _grow_buf(self.k_delta_m_buf, (batch_size, num_kv, new_capacity, 1), target_dtype, t)
+            self.v_delta_m_buf = _grow_buf(self.v_delta_m_buf, (batch_size, num_kv, new_capacity, 1), target_dtype, t)
         self.v_anchors_buf = _grow_buf(self.v_anchors_buf, (batch_size, num_kv, new_group_cap, head_dim), target_dtype, g_used)
         self.v_delta_q_buf = _grow_buf(self.v_delta_q_buf, (batch_size, num_kv, new_capacity, q_cols), q_dtype, t)
         self.v_delta_s_buf = _grow_buf(self.v_delta_s_buf, (batch_size, num_kv, new_capacity, 1), target_dtype, t)
@@ -268,20 +282,24 @@ class CacheGenLayer(DynamicLayer):
         active_k_anchors = self.k_anchors_buf[:, :, group_ids, :]
         k_deltas = key_states - active_k_anchors
         del active_k_anchors
-        k_q, k_s = self._pack_quantized(k_deltas)
+        k_q, k_s, k_m = self._pack_quantized(k_deltas)
         del k_deltas
         self.k_delta_q_buf[:, :, curr : curr + new_tokens].copy_(k_q)
         self.k_delta_s_buf[:, :, curr : curr + new_tokens].copy_(k_s)
-        del k_q, k_s
+        if k_m is not None and self.k_delta_m_buf is not None:
+            self.k_delta_m_buf[:, :, curr : curr + new_tokens].copy_(k_m)
+        del k_q, k_s, k_m
 
         active_v_anchors = self.v_anchors_buf[:, :, group_ids, :]
         v_deltas = value_states - active_v_anchors
         del active_v_anchors
-        v_q, v_s = self._pack_quantized(v_deltas)
+        v_q, v_s, v_m = self._pack_quantized(v_deltas)
         del v_deltas
         self.v_delta_q_buf[:, :, curr : curr + new_tokens].copy_(v_q)
         self.v_delta_s_buf[:, :, curr : curr + new_tokens].copy_(v_s)
-        del v_q, v_s
+        if v_m is not None and self.v_delta_m_buf is not None:
+            self.v_delta_m_buf[:, :, curr : curr + new_tokens].copy_(v_m)
+        del v_q, v_s, v_m
 
         self.total_tokens_seen += new_tokens
 
@@ -300,7 +318,8 @@ class CacheGenLayer(DynamicLayer):
         anchor_bytes = 2 * batch * heads * g_used * self.head_dim * self.k_anchors_buf.element_size()
         delta_bits_bytes = int(math.ceil(2 * batch * heads * t * self.head_dim * (self.effective_bits / 8.0)))
         scale_bytes = 2 * batch * heads * t * self.k_delta_s_buf.element_size()
-        return anchor_bytes + delta_bits_bytes + scale_bytes
+        min_bytes = (2 * batch * heads * t * self.k_delta_m_buf.element_size()) if (self.effective_bits == 2 and self.k_delta_m_buf is not None) else 0
+        return anchor_bytes + delta_bits_bytes + scale_bytes + min_bytes
 
     def get_seq_length(self) -> int:
         return self.total_tokens_seen
@@ -316,9 +335,11 @@ class CacheGenLayer(DynamicLayer):
         self.k_anchors_buf = None
         self.k_delta_q_buf = None
         self.k_delta_s_buf = None
+        self.k_delta_m_buf = None
         self.v_anchors_buf = None
         self.v_delta_q_buf = None
         self.v_delta_s_buf = None
+        self.v_delta_m_buf = None
         self._keys_fallback = None
         self._values_fallback = None
         if hasattr(self, "cumulative_length"):
@@ -339,7 +360,7 @@ class CacheGenCache(Cache):
         anchor_group_size: int = 10,
         shallow_bits: int = 8,
         mid_bits: int = 4,
-        deep_bits: int = 2,
+        deep_bits: int = 4,
     ):
         self.total_layers = int(total_layers)
         self.anchor_group_size = int(anchor_group_size)
@@ -371,8 +392,10 @@ class CacheGenCache(Cache):
 
     @property
     def effective_bits_per_scalar(self) -> float:
-        """Physical bits per KV scalar (layer-tiered deltas + FP16 anchors + scales)."""
-        return 6.392
+        """Physical bits per KV scalar derived from layer-tiered deltas and FP16 anchors."""
+        avg_delta_bits = (self.shallow_bits + self.mid_bits + self.deep_bits) / 3.0
+        g = max(1, self.anchor_group_size)
+        return (16.0 + (g - 1) * avg_delta_bits) / float(g)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         if layer_idx >= len(self.layers):

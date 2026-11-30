@@ -59,6 +59,8 @@ class HeadQLayer(DynamicLayer):
         self.target_device: Any = None
 
         self.basis: torch.Tensor | None = None
+        self.value_bitwidth_policy: str = "a2_weighted"
+        self.value_precision_mask: torch.Tensor | None = None
         self.k_mean: torch.Tensor | None = None
         self.k_std: torch.Tensor | None = None
         self._pending_chunk0_residual: torch.Tensor | None = None
@@ -68,6 +70,11 @@ class HeadQLayer(DynamicLayer):
         self.z_scales_buf: torch.Tensor | None = None
         self.v_packed_buf: torch.Tensor | None = None
         self.v_scales_buf: torch.Tensor | None = None
+        self._v_prefill_fp16: torch.Tensor | None = None
+        self._v_high_indices: torch.Tensor | None = None
+        self._v_high_values: torch.Tensor | None = None
+        self.k_group_size: int = 8
+        self.v_group_size: int = 32
 
         super().__init__()
 
@@ -78,20 +85,38 @@ class HeadQLayer(DynamicLayer):
     def original_positions(self) -> list[int]:
         return list(range(self.total_tokens_seen))
 
+    def _effective_group_size(self, head_dim: int | None = None, is_value: bool = False) -> int | None:
+        dim = head_dim if head_dim is not None else self.head_dim
+        gs = self.v_group_size if is_value else self.k_group_size
+        if dim > 0 and dim % gs == 0:
+            return gs
+        if is_value and dim > 0 and dim % self.k_group_size == 0:
+            return self.k_group_size
+        return None
+
+    def _sidecode_packed_cols(self) -> int:
+        if self.sidecode_bits == 8:
+            return self.rank
+        if self.sidecode_bits == 2:
+            return max(1, self.rank // 4)
+        return self.rank // 2
+
     @property
     def keys(self) -> torch.Tensor | None:
         if not self.is_initialized or self.total_tokens_seen == 0:
             return self._keys_fallback
         assert self.k_packed_buf is not None and self.k_scales_buf is not None
         t = self.total_tokens_seen
+        gs_k = self._effective_group_size(is_value=False)
         k_base = dequantize_key_2bit(
             self.k_packed_buf[:, :, :t, :],
             self.k_scales_buf[:, :, :t, :],
             original_dim=self.head_dim,
             dtype=self.target_dtype,
+            group_size=gs_k,
         )
-        if self.k_std is not None and self.k_mean is not None:
-            k_base.mul_(self.k_std).add_(self.k_mean)
+        if self.k_mean is not None:
+            k_base = k_base + self.k_mean
 
         if self.basis is None:
             return k_base
@@ -102,6 +127,7 @@ class HeadQLayer(DynamicLayer):
             self.z_scales_buf[:, :, :t, :],
             rank=self.rank,
             dtype=self.target_dtype,
+            sidecode_bits=self.sidecode_bits,
         )
         k_corr = torch.matmul(z_recon, self.basis.transpose(-2, -1))
         return k_base.add_(k_corr)
@@ -116,12 +142,20 @@ class HeadQLayer(DynamicLayer):
             return self._values_fallback
         assert self.v_packed_buf is not None and self.v_scales_buf is not None
         t = self.total_tokens_seen
-        return dequantize_value_4bit(
+        gs_v = self._effective_group_size(is_value=True)
+        v_dequant = dequantize_value_4bit(
             self.v_packed_buf[:, :, :t, :],
             self.v_scales_buf[:, :, :t, :],
             original_dim=self.head_dim,
             dtype=self.target_dtype,
+            group_size=gs_v,
         )
+        if self._v_high_indices is not None and self._v_high_values is not None:
+            valid = self._v_high_indices < t
+            if bool(valid.any()):
+                idx = self._v_high_indices[valid]
+                v_dequant[:, :, idx, :] = self._v_high_values[:, :, valid, :].to(v_dequant.dtype)
+        return v_dequant
 
     @values.setter
     def values(self, value: torch.Tensor | None) -> None:
@@ -173,12 +207,16 @@ class HeadQLayer(DynamicLayer):
         else:
             new_capacity = max(required_capacity, self.capacity * 2, 1024)
 
+        gs_k = self._effective_group_size(head_dim, is_value=False)
+        gs_v = self._effective_group_size(head_dim, is_value=True)
+        num_k_scale_cols = (head_dim // gs_k) if gs_k is not None else 1
+        num_v_scale_cols = (head_dim // gs_v) if gs_v is not None else 1
         new_kp = torch.empty((batch_size, num_kv, new_capacity, head_dim // 4), dtype=torch.uint8, device=target_device)
-        new_ks = torch.empty((batch_size, num_kv, new_capacity, 1), dtype=target_dtype, device=target_device)
-        new_zp = torch.empty((batch_size, num_kv, new_capacity, self.rank // 2), dtype=torch.uint8, device=target_device)
+        new_ks = torch.empty((batch_size, num_kv, new_capacity, num_k_scale_cols), dtype=target_dtype, device=target_device)
+        new_zp = torch.empty((batch_size, num_kv, new_capacity, self._sidecode_packed_cols()), dtype=torch.uint8, device=target_device)
         new_zs = torch.empty((batch_size, num_kv, new_capacity, 1), dtype=target_dtype, device=target_device)
         new_vp = torch.empty((batch_size, num_kv, new_capacity, head_dim // 2), dtype=torch.uint8, device=target_device)
-        new_vs = torch.empty((batch_size, num_kv, new_capacity, 1), dtype=target_dtype, device=target_device)
+        new_vs = torch.empty((batch_size, num_kv, new_capacity, num_v_scale_cols), dtype=target_dtype, device=target_device)
 
         if self.total_tokens_seen > 0 and self.k_packed_buf is not None:
             t = self.total_tokens_seen
@@ -197,15 +235,80 @@ class HeadQLayer(DynamicLayer):
         self.v_scales_buf = new_vs
         self.capacity = new_capacity
 
+    def calibrate_from_prompt_queries(self, query_states: torch.Tensor) -> None:
+        """Calibrate PCA basis from prompt queries, bypassing gracefully if N <= 3 or N < rank."""
+        seq_len = query_states.shape[-2]
+        if seq_len <= 3 or seq_len < self.rank:
+            return
+        num_kv = self.num_kv if self.num_kv > 0 else (self.k_packed_buf.shape[1] if self.k_packed_buf is not None else 1)
+        self.basis = compute_per_head_query_pca_basis(
+            query_states, num_kv_heads=num_kv, rank=self.rank
+        ).to(self.target_dtype or query_states.dtype)
+
+        if self._pending_chunk0_residual is not None and self.z_packed_buf is not None and self.z_scales_buf is not None:
+            t0 = self._pending_chunk0_residual.shape[-2]
+            z0_packed, z0_scales, _ = compute_key_sidecode(
+                self._pending_chunk0_residual, self.basis, sidecode_bits=self.sidecode_bits
+            )
+            self.z_packed_buf[:, :, :t0].copy_(z0_packed)
+            self.z_scales_buf[:, :, :t0].copy_(z0_scales.to(self.target_dtype or query_states.dtype))
+            self._pending_chunk0_residual = None
+
+        # A^2-weighted value precision policy with causal masking + sink tokens
+        if self.value_bitwidth_policy == "a2_weighted" and self.k_packed_buf is not None:
+            t = self.total_tokens_seen
+            q_len = query_states.shape[-2]
+            if t > 0:
+                k_curr = self.keys
+                if k_curr is not None:
+                    d = query_states.shape[-1]
+                    scale = d ** -0.5
+                    num_q = query_states.shape[1]
+                    num_k = k_curr.shape[1]
+                    gqa = max(1, num_q // num_k)
+                    k_exp = k_curr.repeat_interleave(gqa, dim=1) if gqa > 1 else k_curr
+                    scores = torch.matmul(query_states.float(), k_exp.float().transpose(-2, -1)) * scale
+                    if q_len > 1:
+                        past_len = max(0, t - q_len)
+                        q_idx = torch.arange(q_len, device=query_states.device).unsqueeze(-1) + past_len
+                        kv_idx = torch.arange(t, device=query_states.device).unsqueeze(0)
+                        scores = scores.masked_fill(~(kv_idx <= q_idx).unsqueeze(0).unsqueeze(0), float("-inf"))
+                    p = torch.softmax(scores, dim=-1)
+                    w_j = (p ** 2).sum(dim=-2).mean(dim=(0, 1))
+                    k_high = max(1, t // 4)
+                    topk_idx = torch.topk(w_j, k=min(k_high, t)).indices
+                    mask = torch.zeros(t, dtype=torch.bool, device=query_states.device)
+                    mask[topk_idx] = True
+                    # Always preserve initial sink tokens in high precision
+                    mask[: min(4, t)] = True
+                    self.value_precision_mask = mask
+                    if self._v_prefill_fp16 is not None and self._v_prefill_fp16.shape[-2] >= t:
+                        hi_idx = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+                        self._v_high_indices = hi_idx
+                        self._v_high_values = self._v_prefill_fp16[:, :, hi_idx, :].clone()
+                        self._v_prefill_fp16 = None
+
     def finalize_chunk0_from_queries(self, query_states: torch.Tensor) -> None:
         """Fit per-KV-head PCA basis from post-RoPE queries and materialize Chunk-0 sidecodes."""
         if self._pending_chunk0_residual is None:
             return
+        seq_len = query_states.shape[-2]
+        # If query_states alone has < rank tokens, combine with pending residual tokens if applicable
         num_kv = self._pending_chunk0_residual.shape[1]
         t0 = self._pending_chunk0_residual.shape[-2]
-        self.basis = compute_per_head_query_pca_basis(
-            query_states, num_kv_heads=num_kv, rank=self.rank
-        ).to(self.target_dtype)
+        total_tokens = t0 + seq_len if query_states is not self._pending_chunk0_residual else t0
+        if total_tokens < self.rank or total_tokens <= 3:
+            return
+        # If query_states is shorter than rank but we have pending residual tokens, concatenate them along seq_dim
+        if seq_len < self.rank and query_states is not self._pending_chunk0_residual:
+            combined_q = torch.cat([self._pending_chunk0_residual, query_states], dim=-2)
+            self.basis = compute_per_head_query_pca_basis(
+                combined_q, num_kv_heads=num_kv, rank=self.rank
+            ).to(self.target_dtype)
+        else:
+            self.basis = compute_per_head_query_pca_basis(
+                query_states, num_kv_heads=num_kv, rank=self.rank
+            ).to(self.target_dtype)
         z0_packed, z0_scales, _ = compute_key_sidecode(
             self._pending_chunk0_residual, self.basis, sidecode_bits=self.sidecode_bits
         )
@@ -244,12 +347,21 @@ class HeadQLayer(DynamicLayer):
             self.k_mean = mean_f.to(self.target_dtype)
             self.k_std = std_f.to(self.target_dtype)
 
-        k_norm = (key_states - self.k_mean) / self.k_std
-        k_packed, k_scales, k_norm_dequant = quantize_key_2bit(k_norm)
-        k_base = k_norm_dequant * self.k_std + self.k_mean
+        gs_k = self._effective_group_size(head_dim, is_value=False)
+        gs_v = self._effective_group_size(head_dim, is_value=True)
+        k_centered = key_states - self.k_mean
+        k_packed, k_scales, k_base_centered = quantize_key_2bit(k_centered, group_size=gs_k)
+        k_base = k_base_centered + self.k_mean
         k_residual = key_states - k_base
 
-        v_packed, v_scales, _ = quantize_value_4bit(value_states)
+        v_packed, v_scales, _ = quantize_value_4bit(value_states, group_size=gs_v)
+        if new_tokens > 1 and self.value_precision_mask is None:
+            if self._v_prefill_fp16 is None:
+                self._v_prefill_fp16 = value_states.detach().clone()
+            else:
+                self._v_prefill_fp16 = torch.cat([self._v_prefill_fp16, value_states.detach()], dim=-2)
+        elif new_tokens == 1:
+            self._v_prefill_fp16 = None
 
         self.k_packed_buf[:, :, curr : curr + new_tokens].copy_(k_packed)
         self.k_scales_buf[:, :, curr : curr + new_tokens].copy_(k_scales.to(key_states.dtype))
@@ -261,12 +373,26 @@ class HeadQLayer(DynamicLayer):
         else:
             if self.basis is None and self._pending_chunk0_residual is not None:
                 # Standalone fallback when no SDPA query hook fired on Chunk 0.
-                self.finalize_chunk0_from_queries(self._pending_chunk0_residual)
-            z_packed, z_scales, _ = compute_key_sidecode(
-                k_residual, self.basis, sidecode_bits=self.sidecode_bits
-            )
-            self.z_packed_buf[:, :, curr : curr + new_tokens].copy_(z_packed)
-            self.z_scales_buf[:, :, curr : curr + new_tokens].copy_(z_scales.to(key_states.dtype))
+                # Combine pending chunk 0 residual with current key_states to have enough tokens for rank
+                combined_source = torch.cat([self._pending_chunk0_residual, key_states], dim=-2)
+                self.basis = compute_per_head_query_pca_basis(
+                    combined_source, num_kv_heads=num_kv, rank=self.rank
+                ).to(self.target_dtype)
+                t0 = self._pending_chunk0_residual.shape[-2]
+                z0_packed, z0_scales, _ = compute_key_sidecode(
+                    self._pending_chunk0_residual, self.basis, sidecode_bits=self.sidecode_bits
+                )
+                assert self.z_packed_buf is not None and self.z_scales_buf is not None
+                self.z_packed_buf[:, :, :t0].copy_(z0_packed)
+                self.z_scales_buf[:, :, :t0].copy_(z0_scales.to(self.target_dtype))
+                self._pending_chunk0_residual = None
+
+            if self.basis is not None:
+                z_packed, z_scales, _ = compute_key_sidecode(
+                    k_residual, self.basis, sidecode_bits=self.sidecode_bits
+                )
+                self.z_packed_buf[:, :, curr : curr + new_tokens].copy_(z_packed)
+                self.z_scales_buf[:, :, curr : curr + new_tokens].copy_(z_scales.to(key_states.dtype))
 
         self.total_tokens_seen += new_tokens
 
@@ -290,7 +416,7 @@ class HeadQLayer(DynamicLayer):
         ]
         extra_bytes = sum(
             x.nelement() * x.element_size()
-            for x in (self.basis, self.k_mean, self.k_std)
+            for x in (self.basis, self.k_mean, self.k_std, self._v_high_values)
             if x is not None
         )
         return extra_bytes + sum(x.nelement() * x.element_size() for x in tensors)
@@ -317,6 +443,10 @@ class HeadQLayer(DynamicLayer):
         self.z_scales_buf = None
         self.v_packed_buf = None
         self.v_scales_buf = None
+        self.value_precision_mask = None
+        self._v_prefill_fp16 = None
+        self._v_high_indices = None
+        self._v_high_values = None
         self.capacity = 0
         self._keys_fallback = None
         self._values_fallback = None

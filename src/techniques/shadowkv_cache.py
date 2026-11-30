@@ -306,6 +306,12 @@ class ShadowKVLayer(DynamicLayer):
         self.total_bytes_transferred_pcie: int = 0
         self.temporal_hits: int = 0
         self.temporal_misses: int = 0
+        self.prefill_h2d_bounce_bytes: int = 0
+
+        self._gpu_prefill_k: torch.Tensor | None = None
+        self._gpu_prefill_v: torch.Tensor | None = None
+        self._last_topk_per_head: torch.Tensor | None = None
+        self._pinned_val_gather: torch.Tensor | None = None
 
         # Lazy fallback CUDA copy stream if layer is used standalone without ShadowKVCache
         self._copy_stream: torch.cuda.Stream | None = None
@@ -369,8 +375,67 @@ class ShadowKVLayer(DynamicLayer):
         k_slice = self._cpu_k_buf[:, :, :needed, :]
         v_slice = self._cpu_v_buf[:, :, :needed, :]
         if key_states.is_cuda:
-            return k_slice.to(device=key_states.device), v_slice.to(device=value_states.device)
+            k_out = k_slice.to(device=key_states.device)
+            v_out = v_slice.to(device=value_states.device)
+            self.prefill_h2d_bounce_bytes += (
+                k_out.nelement() * k_out.element_size() + v_out.nelement() * v_out.element_size()
+            )
+            return k_out, v_out
         return k_slice.clone(), v_slice.clone()
+
+    def _ensure_pinned_val_gather(
+        self, b: int, h_kv: int, needed_tokens: int, d: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Dynamically allocate or grow pinned CPU gather buffer matching exact shape and dtype."""
+        pin = bool(torch.cuda.is_available())
+        if (
+            self._pinned_val_gather is not None
+            and self._pinned_val_gather.ndim == 4
+            and self._pinned_val_gather.shape[0] == b
+            and self._pinned_val_gather.shape[1] == h_kv
+            and self._pinned_val_gather.shape[2] >= needed_tokens
+            and self._pinned_val_gather.shape[3] == d
+            and self._pinned_val_gather.dtype == dtype
+        ):
+            return self._pinned_val_gather[:, :, :needed_tokens, :]
+        cap = max(needed_tokens, 64)
+        self._pinned_val_gather = self._alloc_cpu_staging((b, h_kv, cap, d), dtype, pin)
+        return self._pinned_val_gather[:, :, :needed_tokens, :]
+
+    def _append_prefill_chunk(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keep prefill K/V on GPU while backing up incoming V chunk D2H once (zero H2D bounce)."""
+        b, h_kv, seq_len, d = key_states.shape
+        cur_len = self.total_tokens_seen
+        needed = cur_len + seq_len
+        pin = key_states.is_cuda
+
+        if self._cpu_v_buf is None:
+            init_cap = max(needed, 256) if needed <= 32768 else needed
+            self._cpu_v_buf = self._alloc_cpu_staging((b, h_kv, init_cap, d), value_states.dtype, pin)
+        elif needed > self._cpu_v_buf.shape[2]:
+            cur_cap = self._cpu_v_buf.shape[2]
+            new_cap = min(32768, max(needed, cur_cap * 2)) if needed <= 32768 else max(needed, cur_cap + 4096)
+            new_v = self._alloc_cpu_staging((b, h_kv, new_cap, d), value_states.dtype, pin)
+            if cur_len > 0:
+                new_v[:, :, :cur_len, :].copy_(self._cpu_v_buf[:, :, :cur_len, :])
+            self._cpu_v_buf = new_v
+
+        self._cpu_v_buf[:, :, cur_len:needed, :].copy_(value_states, non_blocking=False)
+        self.total_tokens_seen = needed
+
+        if self._gpu_prefill_k is None:
+            self._gpu_prefill_k = key_states
+            self._gpu_prefill_v = value_states
+        else:
+            self._gpu_prefill_k = torch.cat([self._gpu_prefill_k, key_states], dim=-2)
+            self._gpu_prefill_v = torch.cat([self._gpu_prefill_v, value_states], dim=-2)
+
+        assert self._gpu_prefill_k is not None and self._gpu_prefill_v is not None
+        return self._gpu_prefill_k, self._gpu_prefill_v
 
     def update(
         self,
@@ -385,18 +450,16 @@ class ShadowKVLayer(DynamicLayer):
         self._device = key_states.device
         self._dtype = key_states.dtype
 
-        # Phase 1: Prefill (seq_len > 1) -> stage directly on CPU
+        # Phase 1: Prefill (seq_len > 1) -> keep on GPU + single D2H backup of V (zero H2D bounce)
         if seq_len > 1:
-            return self._append_to_cpu_staging(key_states, value_states)
+            return self._append_prefill_chunk(key_states, value_states)
 
         # Phase 2: Autoregressive Decode (seq_len == 1)
-        # If prefill/dense decode exceeded threshold and prune was not yet called, trigger prune
         if not self.is_offloaded and self.total_tokens_seen > self.svd_threshold_tokens:
             self.prune()
 
         if not self.is_offloaded:
-            # Dense fallback path (S <= svd_threshold_tokens)
-            return self._append_to_cpu_staging(key_states, value_states)
+            return self._append_prefill_chunk(key_states, value_states)
 
         self.total_tokens_seen += 1
         curr_pos = self.total_tokens_seen - 1
@@ -417,7 +480,9 @@ class ShadowKVLayer(DynamicLayer):
         """Trigger SVD key decomposition and host value offload across all prompt tokens."""
         if self.is_offloaded or self.total_tokens_seen <= self.svd_threshold_tokens:
             return
-        if self._cpu_k_buf is None or self._cpu_v_buf is None:
+        if self._cpu_v_buf is None:
+            return
+        if self._gpu_prefill_k is None and self._cpu_k_buf is None:
             return
 
         self.is_offloaded = True
@@ -425,7 +490,17 @@ class ShadowKVLayer(DynamicLayer):
         self.prefill_seq_len = s
         target_device = self._device or torch.device("cpu")
 
-        key_states = self._cpu_k_buf[:, :, :s, :].to(device=target_device)
+        if self._gpu_prefill_k is not None:
+            key_states = self._gpu_prefill_k[:, :, :s, :]
+        else:
+            assert self._cpu_k_buf is not None
+            k_cpu = self._cpu_k_buf[:, :, :s, :]
+            if target_device.type == "cuda":
+                self.prefill_h2d_bounce_bytes += k_cpu.nelement() * k_cpu.element_size()
+            key_states = k_cpu.to(device=target_device)
+
+        self._gpu_prefill_k = None
+        self._gpu_prefill_v = None
         _, _, _, d = key_states.shape
 
         # 1. Compute chunk landmarks and detect outliers while key_states is on GPU
@@ -537,6 +612,8 @@ class ShadowKVLayer(DynamicLayer):
     def resolve_sparse_kv(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute landmark attention, select top-k chunks, and assemble working KV set."""
         if not self.is_offloaded or self.landmarks is None or self.key_a is None or self.key_b is None:
+            if self._gpu_prefill_k is not None and self._gpu_prefill_v is not None:
+                return self._gpu_prefill_k, self._gpu_prefill_v
             if self._cpu_k_buf is not None and self._cpu_v_buf is not None and self.total_tokens_seen > 0:
                 return (
                     self._cpu_k_buf[:, :, : self.total_tokens_seen, :].to(device=query.device),
@@ -556,16 +633,14 @@ class ShadowKVLayer(DynamicLayer):
         if gqa_group_size > 1:
             q_grouped = query.view(b, h_kv, gqa_group_size, q_len, d)
             attn_scores = torch.matmul(q_grouped, landmarks_t.unsqueeze(2)) / math.sqrt(d)
-            chunk_scores = attn_scores.amax(dim=(2, 3))  # [B, H_kv, num_chunks]
+            attn_probs = F.softmax(attn_scores, dim=-1)
+            chunk_scores = attn_probs.amax(dim=(2, 3))  # [B, H_kv, num_chunks]
         else:
             attn_scores = torch.matmul(query, landmarks_t) / math.sqrt(d)
-            chunk_scores = attn_scores.amax(dim=2)  # [B, H_kv, num_chunks]
+            attn_probs = F.softmax(attn_scores, dim=-1)
+            chunk_scores = attn_probs.amax(dim=2)  # [B, H_kv, num_chunks]
 
-        # Center per KV head before cross-head max pooling so high-baseline heads don't starve others
-        chunk_scores = chunk_scores - chunk_scores.amax(dim=-1, keepdim=True)
-        pooled_scores = chunk_scores.amax(dim=(0, 1))  # [num_chunks]
-
-        # 2. Global top-k chunk selection across heads (masking already-resident anchor chunks)
+        # 2. Per-KV-head top-k chunk selection (masking already-resident anchor chunks)
         if (
             self._candidate_tokens is None
             or self._ineligible_chunk_mask is None
@@ -576,105 +651,101 @@ class ShadowKVLayer(DynamicLayer):
             candidate_tokens = self._candidate_tokens
             ineligible_mask = self._ineligible_chunk_mask
 
-        masked_scores = pooled_scores.masked_fill(ineligible_mask, float("-inf"))
-
+        masked_scores = chunk_scores.masked_fill(ineligible_mask.view(1, 1, -1), float("-inf"))  # [B, H_kv, num_chunks]
         k_val = min(self.topk_chunks, len(candidate_tokens))
-        chunk_tokens: dict[int, list[int]] = {}
-        selected_chunks: list[int] = []
+
         if k_val > 0:
-            topk_indices = torch.topk(masked_scores, k=k_val, dim=-1).indices.tolist()
-            for c_idx in topk_indices:
-                if c_idx in candidate_tokens:
-                    chunk_tokens[c_idx] = candidate_tokens[c_idx]
-                    selected_chunks.append(c_idx)
-
-        # 3. Inter-step temporal cache diff & LRU recency update
-        hits: list[int] = []
-        misses: list[int] = []
-        for c_idx in selected_chunks:
-            if c_idx in self._lru_chunks:
-                hits.append(c_idx)
-                self._lru_chunks.move_to_end(c_idx)
-            else:
-                misses.append(c_idx)
-
-        self.temporal_hits += len(hits)
-        self.temporal_misses += len(misses)
-
-        # 4. On miss: fetch missed value chunks, reconstruct missed keys, evict LRU, rebuild sparse cache
-        if misses and self.cpu_values is not None:
-            missed_token_indices: list[int] = []
-            for c_idx in misses:
-                missed_token_indices.extend(chunk_tokens[c_idx])
-
-            missed_idx_tensor = torch.tensor(
-                missed_token_indices,
-                device=query.device,
-                dtype=torch.long,
-            )
-
-            # Fetch Values from Host CPU DRAM over PCIe
-            cpu_indices = missed_idx_tensor.cpu()
-            val_slice = torch.index_select(self.cpu_values, dim=2, index=cpu_indices)
-            self.total_bytes_transferred_pcie += val_slice.nelement() * val_slice.element_size()
-
-            copy_stream = self._get_copy_stream()
-            if copy_stream is not None and query.is_cuda:
-                curr_stream = torch.cuda.current_stream()
-                copy_stream.wait_stream(curr_stream)
-                with torch.cuda.stream(copy_stream):
-                    fetched_values = val_slice.to(device=query.device, non_blocking=True)
-                fetched_values.record_stream(curr_stream)
-                recon_keys = self._reconstruct_keys(missed_idx_tensor, b, h_kv, d, query.dtype)
-                curr_stream.wait_stream(copy_stream)
-            else:
-                fetched_values = val_slice.to(device=query.device)
-                recon_keys = self._reconstruct_keys(missed_idx_tensor, b, h_kv, d, query.dtype)
-
-            # Insert missed chunks and evict least-recently-used chunks beyond topk_chunks
-            for c_idx in misses:
-                self._lru_chunks[c_idx] = len(chunk_tokens[c_idx])
-            while len(self._lru_chunks) > self.topk_chunks:
-                self._lru_chunks.popitem(last=False)
-
-            # Rebuild cached_sparse_{k,v,pos} from surviving chunks + newly fetched chunks (zero duplication)
-            surviving_k: list[torch.Tensor] = []
-            surviving_v: list[torch.Tensor] = []
-            surviving_pos: list[torch.Tensor] = []
-            new_layout: list[tuple[int, int]] = []
-
-            if (
-                self.cached_sparse_keys is not None
+            topk_per_head = torch.topk(masked_scores, k=k_val, dim=-1).indices  # [B, H_kv, k_val]
+            self.cached_topk_indices = set(topk_per_head.reshape(-1).tolist())
+            cache_hit = (
+                self._last_topk_per_head is not None
+                and self._last_topk_per_head.shape == topk_per_head.shape
+                and torch.equal(self._last_topk_per_head, topk_per_head)
+                and self.cached_sparse_keys is not None
                 and self.cached_sparse_values is not None
-                and self.cached_sparse_pos is not None
-            ):
-                offset = 0
-                for c_idx, tok_len in self._cached_chunk_layout:
-                    end_off = offset + tok_len
-                    if c_idx in self._lru_chunks:
-                        surviving_k.append(self.cached_sparse_keys[:, :, offset:end_off, :])
-                        surviving_v.append(self.cached_sparse_values[:, :, offset:end_off, :])
-                        surviving_pos.append(self.cached_sparse_pos[offset:end_off])
-                        new_layout.append((c_idx, tok_len))
-                    offset = end_off
-
-            surviving_k.append(recon_keys)
-            surviving_v.append(fetched_values)
-            surviving_pos.append(missed_idx_tensor)
-            for c_idx in misses:
-                new_layout.append((c_idx, len(chunk_tokens[c_idx])))
-
-            if len(surviving_k) == 1:
-                self.cached_sparse_keys = surviving_k[0]
-                self.cached_sparse_values = surviving_v[0]
-                self.cached_sparse_pos = surviving_pos[0]
+            )
+            if cache_hit:
+                self.temporal_hits += b * h_kv * k_val
             else:
-                self.cached_sparse_keys = torch.cat(surviving_k, dim=2)
-                self.cached_sparse_values = torch.cat(surviving_v, dim=2)
-                self.cached_sparse_pos = torch.cat(surviving_pos, dim=0)
+                if self._last_topk_per_head is not None and self._last_topk_per_head.shape == topk_per_head.shape:
+                    matches = (self._last_topk_per_head.unsqueeze(-1) == topk_per_head.unsqueeze(-2)).any(dim=-1)
+                    n_hits = int(matches.sum().item())
+                    self.temporal_hits += n_hits
+                    self.temporal_misses += (b * h_kv * k_val) - n_hits
+                else:
+                    self.temporal_misses += b * h_kv * k_val
 
-            self._cached_chunk_layout = new_layout
-            self.cached_topk_indices = set(self._lru_chunks.keys())
+                self._last_topk_per_head = topk_per_head.clone()
+                topk_list = topk_per_head.tolist()
+                per_head_tokens: list[list[list[int]]] = []
+                max_len = 0
+                for bi in range(b):
+                    b_list: list[list[int]] = []
+                    for hi in range(h_kv):
+                        toks: list[int] = []
+                        for c_idx in topk_list[bi][hi]:
+                            if c_idx in candidate_tokens:
+                                toks.extend(candidate_tokens[c_idx])
+                        max_len = max(max_len, len(toks))
+                        b_list.append(toks)
+                    per_head_tokens.append(b_list)
+
+                if max_len > 0 and self.cpu_values is not None:
+                    for bi in range(b):
+                        for hi in range(h_kv):
+                            toks = per_head_tokens[bi][hi]
+                            if len(toks) < max_len:
+                                pad_val = toks[-1] if toks else 0
+                                toks.extend([pad_val] * (max_len - len(toks)))
+
+                    idx_gpu = torch.tensor(per_head_tokens, device=query.device, dtype=torch.long)  # [B, H_kv, active_len]
+                    idx_cpu = idx_gpu.cpu()
+
+                    # Gather values per KV head into pinned staging buffer
+                    pinned_view = self._ensure_pinned_val_gather(b, h_kv, max_len, d, query.dtype)
+                    cpu_vals = self.cpu_values
+                    if cpu_vals.dtype != query.dtype:
+                        cpu_vals = cpu_vals.to(query.dtype)
+                    torch.gather(
+                        cpu_vals,
+                        dim=2,
+                        index=idx_cpu.unsqueeze(-1).expand(-1, -1, -1, d),
+                        out=pinned_view,
+                    )
+                    self.total_bytes_transferred_pcie += pinned_view.nelement() * pinned_view.element_size()
+
+                    # Reconstruct per-KV-head keys with per-head RoPE positions
+                    assert self.key_a is not None and self.key_b is not None
+                    a_flat = self.key_a.unsqueeze(1).expand(b, h_kv, -1, -1)  # [B, H_kv, S, r]
+                    r_dim = self.key_a.shape[-1]
+                    a_sel = torch.gather(a_flat, dim=2, index=idx_gpu.unsqueeze(-1).expand(-1, -1, -1, r_dim))
+                    key_b_heads = self.key_b.view(r_dim, h_kv, d).permute(1, 0, 2)  # [H_kv, r, D]
+                    recon_pre = torch.einsum("bhlr,hrd->bhld", a_sel.float(), key_b_heads.float()).to(query.dtype)
+                    cos, sin = compute_rope_for_positions(
+                        positions=idx_gpu.reshape(-1),
+                        head_dim=d,
+                        device=query.device,
+                        dtype=query.dtype,
+                        theta=self.theta,
+                    )
+                    cos = cos.view(b, h_kv, max_len, d)
+                    sin = sin.view(b, h_kv, max_len, d)
+                    recon_keys = apply_rope(recon_pre, cos, sin)
+
+                    copy_stream = self._get_copy_stream()
+                    if copy_stream is not None and query.is_cuda:
+                        curr_stream = torch.cuda.current_stream()
+                        copy_event = torch.cuda.Event()
+                        with torch.cuda.stream(copy_stream):
+                            fetched_values = pinned_view.to(device=query.device, non_blocking=True)
+                            copy_event.record(copy_stream)
+                        curr_stream.wait_event(copy_event)
+                    else:
+                        fetched_values = pinned_view.to(device=query.device)
+
+                    self.cached_sparse_keys = recon_keys
+                    self.cached_sparse_values = fetched_values
+                    self.cached_sparse_pos = idx_gpu
 
         # 5. Assemble Working KV Set: Anchors (Sink + Outliers + Local) + Cached Sparse Chunks
         assert self.gpu_anchor_keys is not None and self.gpu_anchor_values is not None
@@ -698,6 +769,10 @@ class ShadowKVLayer(DynamicLayer):
         self.total_tokens_seen = 0
         self.prefill_seq_len = 0
         self.head_dim = 0
+        self.prefill_h2d_bounce_bytes = 0
+        self._gpu_prefill_k = None
+        self._gpu_prefill_v = None
+        self._last_topk_per_head = None
         self._device = None
         self._dtype = None
         if not self._theta_explicit:

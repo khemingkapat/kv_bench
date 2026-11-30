@@ -215,6 +215,10 @@ def _install_pytorch_infinigen_hooks() -> None:
             layer_idx = getattr(module, "layer_idx", None)
             if layer_idx is not None and layer_idx < len(cache.layers):
                 layer = cache.layers[layer_idx]
+                if hasattr(cache, "ensure_attention_pre_hook"):
+                    cache.ensure_attention_pre_hook(module, layer_idx)
+                if not getattr(layer, "_rot_from_q_proj", False) and hasattr(module, "q_proj"):
+                    layer.calibrate_skew_from_q_proj(module.q_proj, key, query)
                 if query.shape[-2] == 1 and getattr(layer, "total_tokens_seen", 0) > getattr(layer, "block_size", 16):
                     if key.device == query.device:
                         key, value = layer.resolve_active_kv(query)
