@@ -2,7 +2,7 @@
 
 **Primary Axis:** `SPATIAL` | **All Axes:** `SPATIAL, TEMPORAL, STRUCTURAL` | **Model:** `Qwen3-4B-Instruct-2507` (16.0 GiB Cap, PyTorch Native SDPA)
 
-**Artifact Provenance (SHA-256):** `infinigen_hardware_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`5a7c462b7b06…`) | `infinigen_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`7de335c39d7b…`) | `infinigen_niah_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`1e382e024b34…`)
+**Artifact Provenance (SHA-256):** `infinigen_hardware_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`25ca45ad3d3f…`) | `infinigen_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`3ca66bc9cf74…`) | `infinigen_niah_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`2f845d257dbd…`)
 
 ---
 
@@ -20,17 +20,17 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 | Context | Status | Peak Alloc (MB) | Peak Reserved (MB) | Warm TTFT (s) | Cold TTFT (s) | TPOT Mean (ms) | TPOT P95 (ms) | Throughput (tok/s) | Host RSS Δ (MB) | Memcpy (B/tok) |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | SUCCESS | 8088.6 | 8182.0 | 0.479 | 0.000 | 46.79 | 46.79 | 21.37 | 2318.9 | 12799978.8 |
-| 1024 | SUCCESS | 8172.4 | 8444.0 | 0.519 | 0.000 | 46.81 | 46.81 | 21.36 | 2324.1 | 17680249.1 |
-| 2048 | SUCCESS | 8671.5 | 8850.0 | 0.667 | 0.000 | 62.49 | 62.49 | 16.00 | 3085.3 | 47041741.6 |
-| 4096 | SUCCESS | 9103.6 | 9450.0 | 1.063 | 0.000 | 164.19 | 164.19 | 6.09 | 6197.2 | 231949922.9 |
-| 8192 | SUCCESS | 9965.3 | 10330.0 | 2.203 | 0.000 | 183.19 | 183.19 | 5.46 | 9052.6 | 297985049.5 |
-| 16384 | FAILED | — | — | — | — | — | — | — | — | — |
+| 512 | SUCCESS | 7947.9 | 8024.0 | 0.160 | 0.000 | 57.31 | 57.31 | 17.45 | 2335.2 | 13767050.1 |
+| 1024 | SUCCESS | 8171.3 | 8442.0 | 0.211 | 0.000 | 75.23 | 75.23 | 13.29 | 2473.4 | 39478618.9 |
+| 2048 | SUCCESS | 8671.5 | 8850.0 | 0.364 | 0.000 | 99.60 | 99.60 | 10.04 | 3558.6 | 80483882.2 |
+| 4096 | SUCCESS | 9103.6 | 9450.0 | 0.778 | 0.000 | 135.13 | 135.13 | 7.40 | 3562.7 | 139159852.1 |
+| 8192 | SUCCESS | 9965.3 | 10330.0 | 1.977 | 0.000 | 204.77 | 204.77 | 4.88 | 5415.0 | 273201114.6 |
+| 16384 | SUCCESS | 11724.9 | 12290.0 | 5.982 | 0.000 | 375.48 | 375.48 | 2.66 | 8420.0 | 585991290.1 |
 | 32768 | FAILED | — | — | — | — | — | — | — | — | — |
 
 ![InfiniGen Hardware Sweep](../figures/wp3/infinigen/hardware_sweep.png)
 
-> **Missing Data Note:** Context(s) `16384` (Subprocess terminated with exit code -9), `32768` (Subprocess terminated with exit code -9) did not complete (host OOM / process terminated) and are shown as missing (`—`) rather than plotted as `0`.
+> **Missing Data Note:** Context(s) `32768` (Subprocess terminated with exit code -9) did not complete (host OOM / process terminated) and are shown as missing (`—`) rather than plotted as `0`.
 
 ### 2.2 KL Divergence & Logit Fidelity
 
@@ -38,17 +38,18 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 | Context | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 512 | 6.8066 | 15.3972 | 4.69 |
-| 1024 | 3.0905 | 15.3985 | 3.12 |
-| 2048 | 4.3715 | 14.7357 | 1.56 |
-| 4096 | 12.3961 | 15.1905 | 4.69 |
-| 8192 | 5.2878 | 15.4180 | 12.50 |
+| 512 | 12.8489 | 15.4200 | 7.81 |
+| 1024 | 9.9567 | 15.4247 | 28.12 |
+| 2048 | 9.8702 | 15.4249 | 28.12 |
+| 4096 | 7.3025 | 15.1387 | 46.88 |
+| 8192 | 11.7583 | 15.4249 | 10.94 |
+| 16384 | 12.5022 | 15.4249 | 9.38 |
 
 #### LongMemEval Conversational Sweep
 
 | Context Tier | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 32768 | 8.9842 | 15.4249 | 4.93 |
+| 32768 | 6.3559 | 15.4249 | 55.96 |
 
 ![InfiniGen KL Fidelity](../figures/wp3/infinigen/kl_fidelity.png)
 
@@ -56,17 +57,17 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 | Depth \ Context | 2048 | 4096 |
 |---:|:---:|:---:|
-| 0.0 | FAIL | FAIL |
-| 0.1 | FAIL | FAIL |
-| 0.2 | FAIL | FAIL |
-| 0.3 | FAIL | FAIL |
-| 0.4 | FAIL | FAIL |
-| 0.5 | FAIL | FAIL |
-| 0.6 | FAIL | FAIL |
-| 0.7 | FAIL | FAIL |
-| 0.8 | FAIL | FAIL |
-| 0.9 | FAIL | FAIL |
-| **Overall Accuracy** | **0.0%** | **0.0%** |
+| 0.0 | PASS | PASS |
+| 0.1 | PASS | PASS |
+| 0.2 | PASS | PASS |
+| 0.3 | PASS | PASS |
+| 0.4 | PASS | PASS |
+| 0.5 | PASS | PASS |
+| 0.6 | PASS | PASS |
+| 0.7 | PASS | PASS |
+| 0.8 | PASS | PASS |
+| 0.9 | PASS | PASS |
+| **Overall Accuracy** | **100.0%** | **100.0%** |
 
 ### 2.4 LongMemEval & Post-Hoc Diagnostics
 
@@ -74,17 +75,17 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **15.3%** | **23/150** | 77 | 50 | 1 | 54/150 | 1.00 | 16.00 |
+| 32768 | **67.3%** | **101/150** | 4 | 45 | 6 | 142/150 | 1.00 | 16.00 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 30.0% | 90.0% | -60.0% |
-| `cross_session_reasoning` | 30 | 0.0% | 43.3% | -43.3% |
-| `information_update` | 30 | 3.3% | 66.7% | -63.3% |
-| `relative_timeframe` | 30 | 10.0% | 30.0% | -20.0% |
-| `unanswerable_refusal` | 30 | 33.3% | 100.0% | -66.7% |
+| `fact_recall` | 30 | 90.0% | 90.0% | +0.0% |
+| `cross_session_reasoning` | 30 | 46.7% | 43.3% | +3.3% |
+| `information_update` | 30 | 70.0% | 66.7% | +3.3% |
+| `relative_timeframe` | 30 | 33.3% | 30.0% | +3.3% |
+| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
 
 ![InfiniGen LongMemEval Diagnostics](../figures/wp3/infinigen/longmem_diagnostics.png)
 
@@ -96,17 +97,16 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 Tested with k_proxy_ratio=0.3, alpha_threshold=4.0, and max_budget_ratio=0.35. Maintaining proxy projections and speculative prefetch buffers alongside CPU swap introduces substantial auxiliary GPU memory and control-plane overhead.
 
-On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 0%, 4096: 0%**.
+On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), InfiniGen achieves **23/150 (15.3%)** vs. baseline **99/150 (66.0%)**, with **77** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), InfiniGen achieves **101/150 (67.3%)** vs. baseline **99/150 (66.0%)**, with **4** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
-- No clear advantage observed over baseline in the current run.
+- Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
+- Preserves strong LongMemEval semantic accuracy (**101/150 = 67.3%** vs. 99/150 = 66.0% baseline; **4** quality regressions).
 
 ### Cons
 
-- Hardware sweep failed at context(s) **16384, 32768** (**Subprocess terminated with exit code -9**).
-- Elevated PG-19 logit divergence (mean KL = **6.39**, Top-1 = **5.3%**).
-- NIAH retrieval drops to **0%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **23/150 (15.3%)** vs. 99/150 (66.0%) baseline (**77** quality regressions).
+- Hardware sweep failed at context(s) **32768** (**Subprocess terminated with exit code -9**).
+- Elevated PG-19 logit divergence (mean KL = **10.71**, Top-1 = **21.9%**).

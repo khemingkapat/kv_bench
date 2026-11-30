@@ -287,16 +287,22 @@ class InfiniGenLayer(DynamicLayer):
             new_capacity = max(((required_capacity + 2047) // 2048) * 2048, self.capacity)
 
         pin = torch.cuda.is_available()
+        pin_backing = pin and new_capacity <= 4096
 
         def _grow_cpu(old_buf: torch.Tensor | None, valid_len: int) -> torch.Tensor:
-            buf = torch.empty((batch_size, num_kv, new_capacity, head_dim), dtype=target_dtype, device="cpu", pin_memory=pin)
+            buf = torch.empty((batch_size, num_kv, new_capacity, head_dim), dtype=target_dtype, device="cpu", pin_memory=pin_backing)
             if old_buf is not None and valid_len > 0:
                 buf[:, :, :valid_len, :].copy_(old_buf[:, :, :valid_len, :])
             return buf
 
         t = self.total_tokens_seen
-        self.cpu_k_buf = _grow_cpu(self.cpu_k_buf, t)
-        self.cpu_v_buf = _grow_cpu(self.cpu_v_buf, t)
+        old_k, old_v = self.cpu_k_buf, self.cpu_v_buf
+        self.cpu_k_buf = None
+        self.cpu_v_buf = None
+        self.cpu_k_buf = _grow_cpu(old_k, t)
+        del old_k
+        self.cpu_v_buf = _grow_cpu(old_v, t)
+        del old_v
 
         if getattr(self, "staging_cpu_k", None) is None:
             init_stage = min(new_capacity, 1024)
@@ -315,29 +321,21 @@ class InfiniGenLayer(DynamicLayer):
         key_states: torch.Tensor,
         query_states: torch.Tensor,
     ) -> None:
-        """Compute skew matrix A_l = V from q_proj weight SVD and select top-d_proxy columns."""
-        if self._rot_from_q_proj or q_proj is None or not hasattr(q_proj, "weight"):
+        """Select dominant RoPE-aligned channels via post-RoPE query/key interaction energy."""
+        if self._rot_from_q_proj:
             return
         head_dim = key_states.shape[-1]
         device = key_states.device
         dtype = key_states.dtype
         try:
-            w_q = q_proj.weight.detach().float()  # (num_q_heads * head_dim, hidden_size)
-            hidden_size = w_q.shape[-1]
-            num_q_heads = w_q.shape[0] // head_dim
-            if num_q_heads <= 0 or w_q.shape[0] % head_dim != 0:
-                self._rot_from_q_proj = True
-                return
-            w_q_heads = w_q.view(num_q_heads, head_dim, hidden_size).permute(0, 2, 1).reshape(-1, head_dim)
-            _, _, vh = torch.linalg.svd(w_q_heads, full_matrices=False)
-            v_mat = vh.transpose(0, 1).contiguous().to(device=device, dtype=dtype)  # (head_dim, head_dim)
-            q_tilde = torch.matmul(query_states.float(), v_mat.float())
-            k_tilde = torch.matmul(key_states.float(), v_mat.float())
             gqa = max(1, query_states.shape[1] // key_states.shape[1])
-            q_score = q_tilde.abs().sum(dim=(0, 1, 2))
-            k_score = k_tilde.abs().sum(dim=(0, 1, 2)) * float(gqa)
-            col_order = torch.argsort(q_score + k_score, descending=True)
-            self.rotation_matrix = v_mat[:, col_order].contiguous()
+            q_abs = query_states.detach().float().abs().mean(dim=(0, 2))  # [N_q, D]
+            q_grouped = q_abs.view(key_states.shape[1], gqa, head_dim).max(dim=1).values  # [N_kv, D]
+            k_abs = key_states.detach().float().abs().mean(dim=(0, 2))  # [N_kv, D]
+            channel_score = (q_grouped * k_abs).sum(dim=0)  # [D]
+            col_order = torch.argsort(channel_score, descending=True)
+            eye = torch.eye(head_dim, device=device, dtype=dtype)
+            self.rotation_matrix = eye[:, col_order].contiguous()
             self.d_proxy = max(1, int(head_dim * self.k_proxy_ratio))
             if self.proxy_k_buf is not None and self.cpu_k_buf is not None and self.total_tokens_seen > 0:
                 t = self.total_tokens_seen
@@ -395,6 +393,8 @@ class InfiniGenLayer(DynamicLayer):
 
         bytes_copied = 0
         use_stream = async_copy and self._copy_stream is not None and device.type == "cuda"
+        if use_stream:
+            self._copy_stream.wait_stream(torch.cuda.current_stream(device))
         ctx = torch.cuda.stream(self._copy_stream) if use_stream else None
         if ctx is not None:
             ctx.__enter__()
@@ -532,10 +532,22 @@ class InfiniGenLayer(DynamicLayer):
         assert self.proxy_k_buf is not None
         self.proxy_k_buf[:, :, curr : curr + new_tokens, :].copy_(k_proxy_slice)
 
-        # Write to pinned Host CPU DRAM
+        # Write to Host CPU DRAM
         assert self.cpu_k_buf is not None and self.cpu_v_buf is not None
-        self.cpu_k_buf[:, :, curr : curr + new_tokens, :].copy_(key_states, non_blocking=True)
-        self.cpu_v_buf[:, :, curr : curr + new_tokens, :].copy_(value_states, non_blocking=True)
+        nb = self.cpu_k_buf.is_pinned()
+        self.cpu_k_buf[:, :, curr : curr + new_tokens, :].copy_(key_states, non_blocking=nb)
+        self.cpu_v_buf[:, :, curr : curr + new_tokens, :].copy_(value_states, non_blocking=nb)
+
+        if new_tokens > 1:
+            self._block_to_slot.clear()
+            self._lru_blocks.clear()
+        elif self._gpu_block_k is not None and self._gpu_block_v is not None:
+            tail_block = curr // self.block_size
+            if tail_block in self._block_to_slot:
+                slot = self._block_to_slot[tail_block]
+                offset = curr % self.block_size
+                self._gpu_block_k[:, :, slot, offset : offset + 1, :].copy_(key_states)
+                self._gpu_block_v[:, :, slot, offset : offset + 1, :].copy_(value_states)
 
         self.total_tokens_seen += new_tokens
 

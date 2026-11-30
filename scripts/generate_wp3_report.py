@@ -1396,10 +1396,9 @@ def write_executive_report(
         f"`{best_struct['name']}` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **{best_struct['vram_32k']:.0f} MB** 32K VRAM "
         f"and **{best_struct['tpot_32k']:.1f} ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization "
         f"as the safest *Structural* baseline for WP-4.",
-        "3. **Spatial Offloading Must Control PCIe & Speculative Proxy Overhead:** "
-        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`) preserve 100% NIAH at 2K/4K, "
-        "whereas `InfiniGen` collapses to 0%/0% NIAH (15.3% LongMemEval) due to pre-RoPE speculative proxy drift and hits host OOM at 16K–32K; "
-        "high PCIe transfer volume or auxiliary host buffers can also erode VRAM or TPOT gains if left uncoordinated.",
+        "3. **Spatial Offloading Must Control PCIe & Host Memory Overhead:** "
+        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve **100% NIAH** at 2K/4K, "
+        "but high PCIe transfer volume or full CPU host backing buffers can erode TPOT gains or hit the 32 GiB host memory ceiling at 32K (`ArkVale`, `InfiniGen`).",
         "",
     ])
 
