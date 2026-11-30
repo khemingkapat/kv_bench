@@ -10,7 +10,7 @@
 
 ArkVale organizes the KV cache into fixed-size pages offloaded to CPU RAM and maintains Axis-Aligned Bounding Box (AABB) geometric digests on the GPU to recall and page-in only the relevant KV pages per query.
 
-- **Evaluated Configuration:** `page_size=16`, `active_pages_budget=16`, `exempt_early_layers=2`, `block_size=16`
+- **Evaluated Configuration:** `page_size=16`, `active_pages_budget=128`, `exempt_early_layers=2`, `block_size=16`
 
 ---
 
@@ -95,7 +95,7 @@ ArkVale organizes the KV cache into fixed-size pages offloaded to CPU RAM and ma
 
 ### Why It Is Better or Worse Than Baseline
 
-Tested with page_size=16, active_pages_budget=16, and exempt_early_layers=2. While GPU-resident pages stay tightly bounded, post-hoc retention inspection sees only the active GPU-resident pages unless offloaded pages are recalled.
+Tested with page_size=16, active_pages_budget=128, and exempt_early_layers=2. While GPU-resident pages stay bounded, full CPU pinned page buffers raise host RSS at 16K and exhaust host memory at 32K under 32 GiB cluster limits.
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
@@ -108,5 +108,5 @@ On LongMemEval (150 quantile-sampled official questions at native length up to 3
 
 ### Cons
 
-- 32K hardware sweep did not complete (**Subprocess terminated with exit code -9**).
+- Hardware sweep failed at context(s) **32768** (**Subprocess terminated with exit code -9**).
 - Degrades LongMemEval semantic accuracy to **68/150 (45.3%)** vs. 99/150 (66.0%) baseline (**34** quality regressions).

@@ -73,12 +73,12 @@ This executive report synthesizes empirical results across all 11 reproduced KV-
 ### WP3-9: InfiniGen (`SPATIAL`) — [Full Profile](wp3_profiles/infinigen.md)
 - **Mechanism:** InfiniGen speculatively prefetches important KV blocks from CPU memory one layer ahead by using low-rank key proxies and threshold-based importance prediction to overlap host-to-device transfers with layer computation.
 - **Prominent Upside:** Bounded execution within 16 GiB cap
-- **Primary Trade-Off:** 32K hardware sweep failed/pending; NIAH drops to **0% @2K / 0% @4K**; LongMemEval drops to **23/150 (15.3%)** (77 regressions)
+- **Primary Trade-Off:** 32K hardware sweep failed (Subprocess terminated with exit code -9); NIAH drops to **0% @2K / 0% @4K**; LongMemEval drops to **23/150 (15.3%)** (77 regressions)
 
 ### WP3-10: ArkVale (`STRUCTURAL`) — [Full Profile](wp3_profiles/arkvale.md)
 - **Mechanism:** ArkVale organizes the KV cache into fixed-size pages offloaded to CPU RAM and maintains Axis-Aligned Bounding Box (AABB) geometric digests on the GPU to recall and page-in only the relevant KV pages per query.
 - **Prominent Upside:** **100% NIAH** exact-match retrieval (2K & 4K)
-- **Primary Trade-Off:** 32K hardware sweep failed/pending; LongMemEval drops to **68/150 (45.3%)** (34 regressions)
+- **Primary Trade-Off:** 32K hardware sweep failed (Subprocess terminated with exit code -9); LongMemEval drops to **68/150 (45.3%)** (34 regressions)
 
 ### WP3-11: EpiCache (`STRUCTURAL`) — [Full Profile](wp3_profiles/epicache.md)
 - **Mechanism:** EpiCache clusters conversational/context history into episodic segments and allocates per-layer KV budgets according to layer sensitivity, pruning low-sensitivity tokens within each episode to fit a compact GPU budget.
@@ -107,4 +107,4 @@ This executive report synthesizes empirical results across all 11 reproduced KV-
 
 1. **Lowest Memory & Fastest Decode Come from Structural Eviction, at the Cost of NIAH Recall:** `EpiCache` achieves the lowest 32K VRAM (**8567 MB**) and `StreamingLLM` achieves the fastest 32K decode (**20.9 ms/tok**), but both lose non-local needles at 4K.
 2. **4-Bit KV Quantization Preserves Full-Context Recall Without Catastrophic Overhead:** `QServe KV4` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **10185 MB** 32K VRAM and **67.3 ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization as the safest *Structural* baseline for WP-4.
-3. **Spatial Offloading Must Control PCIe & Auxiliary Buffer Overhead:** Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve 100% NIAH at 2K/4K, but high PCIe transfer volume or auxiliary prefetch buffers can erode VRAM or TPOT gains if left uncoordinated.
+3. **Spatial Offloading Must Control PCIe & Speculative Proxy Overhead:** Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`) preserve 100% NIAH at 2K/4K, whereas `InfiniGen` collapses to 0%/0% NIAH (15.3% LongMemEval) due to pre-RoPE speculative proxy drift and hits host OOM at 16K–32K; high PCIe transfer volume or auxiliary host buffers can also erode VRAM or TPOT gains if left uncoordinated.

@@ -106,7 +106,7 @@ On LongMemEval (150 quantile-sampled official questions at native length up to 3
 
 ### Cons
 
-- 32K hardware sweep did not complete (**Subprocess terminated with exit code -9**).
+- Hardware sweep failed at context(s) **16384, 32768** (**Subprocess terminated with exit code -9**).
 - Elevated PG-19 logit divergence (mean KL = **6.39**, Top-1 = **5.3%**).
 - NIAH retrieval drops to **0%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`), confirming loss of early/non-local needle tokens.
 - Degrades LongMemEval semantic accuracy to **23/150 (15.3%)** vs. 99/150 (66.0%) baseline (**77** quality regressions).

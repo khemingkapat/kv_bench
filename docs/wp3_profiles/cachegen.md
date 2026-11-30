@@ -10,7 +10,7 @@
 
 CacheGen encodes KV tensors using anchor-delta compression (storing periodic anchor tokens at higher precision and encoding intermediate tokens as deltas) combined with layer-tiered bit allocation across shallow, middle, and deep transformer layers.
 
-- **Evaluated Configuration:** `anchor_group_size=10`, `shallow_bits=8`, `mid_bits=4`, `deep_bits=2`, `block_size=16`
+- **Evaluated Configuration:** `anchor_group_size=10`, `shallow_bits=8`, `mid_bits=4`, `deep_bits=4`, `block_size=16`
 
 ---
 
@@ -94,7 +94,7 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 ### Why It Is Better or Worse Than Baseline
 
-Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=2. Aggressive 2-bit quantization in deep layers reduces memory footprint but can degrade fine-grained multi-hop and exact-match retrieval.
+Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=4. Layer-tiered 8/4/4-bit anchor-delta quantization preserves exact-match NIAH recall while keeping memory bounded, though delta packing adds moderate host/device overhead.
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 

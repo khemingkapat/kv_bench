@@ -169,9 +169,9 @@ TECHNIQUES: list[dict[str, Any]] = [
             "layer-tiered bit allocation across shallow, middle, and deep transformer layers."
         ),
         "mechanism_note": (
-            "Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=2. "
-            "Aggressive 2-bit quantization in deep layers reduces memory footprint but can degrade "
-            "fine-grained multi-hop and exact-match retrieval."
+            "Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=4. "
+            "Layer-tiered 8/4/4-bit anchor-delta quantization preserves exact-match NIAH recall while "
+            "keeping memory bounded, though delta packing adds moderate host/device overhead."
         ),
     },
     {
@@ -203,9 +203,9 @@ TECHNIQUES: list[dict[str, Any]] = [
             "and page-in only the relevant KV pages per query."
         ),
         "mechanism_note": (
-            "Tested with page_size=16, active_pages_budget=16, and exempt_early_layers=2. "
-            "While GPU-resident pages stay tightly bounded, post-hoc retention inspection sees "
-            "only the active GPU-resident pages unless offloaded pages are recalled."
+            "Tested with page_size=16, active_pages_budget=128, and exempt_early_layers=2. "
+            "While GPU-resident pages stay bounded, full CPU pinned page buffers raise host RSS at "
+            "16K and exhaust host memory at 32K under 32 GiB cluster limits."
         ),
     },
     {
@@ -604,11 +604,13 @@ def build_diagnostic_narrative(
     b_lm_tot = sum(r["extra"].get("diag_total_inspected", 0) for r in base_lm)
 
     if hw_res:
+        failed_list = [r for r in hw_res if not _is_valid_hw_row(r)]
+        if failed_list:
+            ctx_str = ", ".join(str(r["requested_ctx"]) for r in failed_list)
+            err_msg = failed_list[0].get("error") or failed_list[0].get("status", "FAILED")
+            cons.append(f"Hardware sweep failed at context(s) **{ctx_str}** (**{err_msg}**).")
         r32 = next((r for r in hw_res if r["requested_ctx"] == 32768), hw_res[-1])
-        if r32.get("status") != "SUCCESS" or r32.get("tpot_mean_ms", 0) <= 0:
-            err_msg = r32.get("error") or r32.get("status", "FAILED")
-            cons.append(f"32K hardware sweep did not complete (**{err_msg}**).")
-        else:
+        if _is_valid_hw_row(r32):
             vram_diff_pct = (r32["peak_alloc_mb"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
             tpot_ratio = r32["tpot_mean_ms"] / b32["tpot_mean_ms"]
             if vram_diff_pct < -5.0:
@@ -754,7 +756,13 @@ def write_technique_profile(
     elif lm_res:
         plot_longmem_diagnostics(tech, lm_res, base_lm, fig_dir / "longmem_diagnostics.png")
 
-    cfg = (manifest or {}).get("technique_config", {})
+    cfg = dict((manifest or {}).get("technique_config", {}))
+    live_extra = next((r.get("extra", {}) for r in (hw_res or lm_res or []) if _is_valid_hw_row(r)), {})
+    for k in list(cfg.keys()):
+        if k in live_extra:
+            cfg[k] = live_extra[k]
+    if "cpu_delegation" in live_extra:
+        cfg["cpu_delegation"] = live_extra["cpu_delegation"]
     cfg_str = ", ".join(f"`{k}={v}`" for k, v in cfg.items() if k != "cache_class")
 
     lines: list[str] = [
@@ -1007,17 +1015,17 @@ def plot_overview_figures(
     for axis, col in axis_colors.items():
         ax.scatter([], [], color=col, label=f"Axis: {axis}", s=80)
     if omitted:
-        note_lbl = "Excluded (WP-3 collapse)" if use_v2 else "Pending 32K HW Sweep"
+        note_lbl = "Omitted @ 32K (OOM / Failed)" if use_v2 else "Pending 32K HW Sweep"
         ax.text(
             0.99,
-            0.02,
+            0.29,
             f"{note_lbl}: {', '.join(omitted)}",
             transform=ax.transAxes,
             ha="right",
             va="bottom",
             fontsize=8,
-            color="#666666",
-            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#f8f9fa", "edgecolor": "#cccccc"},
+            color="#b02a37",
+            bbox={"boxstyle": "round,pad=0.3", "facecolor": "#fff5f5", "edgecolor": "#f1aeb5"},
         )
     if use_v2:
         ax.set_title("WP-3 Pareto Trade-Off: 32K Peak VRAM vs. LongMemEval Semantic Accuracy")
@@ -1028,7 +1036,7 @@ def plot_overview_figures(
         ax.set_xlabel("Peak Allocated VRAM at 32K (MB) — Lower is Better")
         ax.set_ylabel("Raw Substring LongMemEval Passes (out of 99; collapse-only)*")
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8.5, loc="lower left")
+    ax.legend(fontsize=8.5, loc="lower right")
     fig.tight_layout()
     fig.savefig(OVERVIEW_FIG_DIR / "pareto_vram_vs_quality.png")
     plt.close(fig)
@@ -1214,8 +1222,10 @@ def format_dynamic_spotlight(s: dict[str, Any], tech: dict[str, Any], b32: dict[
             upside_parts.append(f"**{abs(vram_pct):.1f}% lower 32K VRAM** ({s['vram_32k']:.0f} MB)")
         elif vram_pct > 5.0:
             caveat_parts.append(f"**+{vram_pct:.1f}% higher 32K VRAM** ({s['vram_32k']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)")
+    elif s.get("hw_32k_failure"):
+        caveat_parts.append(f"32K hardware sweep failed ({s['hw_32k_failure']})")
     else:
-        caveat_parts.append("32K hardware sweep failed/pending")
+        caveat_parts.append("32K hardware sweep is pending")
 
     if s["tpot_32k"] is not None and s["tpot_32k"] > 0:
         ratio = s["tpot_32k"] / b32["tpot_mean_ms"]
@@ -1386,9 +1396,10 @@ def write_executive_report(
         f"`{best_struct['name']}` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **{best_struct['vram_32k']:.0f} MB** 32K VRAM "
         f"and **{best_struct['tpot_32k']:.1f} ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization "
         f"as the safest *Structural* baseline for WP-4.",
-        "3. **Spatial Offloading Must Control PCIe & Auxiliary Buffer Overhead:** "
-        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve 100% NIAH at 2K/4K, "
-        "but high PCIe transfer volume or auxiliary prefetch buffers can erode VRAM or TPOT gains if left uncoordinated.",
+        "3. **Spatial Offloading Must Control PCIe & Speculative Proxy Overhead:** "
+        "Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`) preserve 100% NIAH at 2K/4K, "
+        "whereas `InfiniGen` collapses to 0%/0% NIAH (15.3% LongMemEval) due to pre-RoPE speculative proxy drift and hits host OOM at 16K–32K; "
+        "high PCIe transfer volume or auxiliary host buffers can also erode VRAM or TPOT gains if left uncoordinated.",
         "",
     ])
 
