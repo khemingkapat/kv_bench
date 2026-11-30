@@ -2,7 +2,7 @@
 
 **Primary Axis:** `STRUCTURAL` | **All Axes:** `STRUCTURAL, SPATIAL` | **Model:** `Qwen3-4B-Instruct-2507` (16.0 GiB Cap, PyTorch Native SDPA)
 
-**Artifact Provenance (SHA-256):** `epicache_hardware_pytorch_16gb.json`: `VERIFIED` (`f2e7550025d3…`) | `epicache_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`b3b319b85f68…`) | `epicache_niah_pytorch_16gb.json`: `VERIFIED` (`fc945c375ed7…`)
+**Artifact Provenance (SHA-256):** `epicache_hardware_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`44f1acc185f7…`) | `epicache_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`9f663dc8813d…`) | `epicache_niah_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`b405112388ec…`)
 
 ---
 
@@ -20,13 +20,13 @@ EpiCache clusters conversational/context history into episodic segments and allo
 
 | Context | Status | Peak Alloc (MB) | Peak Reserved (MB) | Warm TTFT (s) | Cold TTFT (s) | TPOT Mean (ms) | TPOT P95 (ms) | Throughput (tok/s) | Host RSS Δ (MB) | Memcpy (B/tok) |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | SUCCESS | 7911.7 | 7998.0 | 0.039 | 0.000 | 20.91 | 20.91 | 47.81 | 1985.1 | 201.8 |
-| 1024 | SUCCESS | 8126.2 | 8164.0 | 0.070 | 0.000 | 30.36 | 30.36 | 32.94 | 2328.0 | 291200.8 |
-| 2048 | SUCCESS | 8566.9 | 8624.0 | 0.164 | 0.000 | 30.11 | 30.11 | 33.21 | 2381.1 | 296073.8 |
-| 4096 | SUCCESS | 8566.9 | 8924.0 | 0.343 | 0.000 | 30.14 | 30.14 | 33.18 | 2419.2 | 305819.8 |
-| 8192 | SUCCESS | 8567.0 | 8924.0 | 0.713 | 0.000 | 30.38 | 30.38 | 32.91 | 2501.4 | 325311.8 |
-| 16384 | SUCCESS | 8567.0 | 8924.0 | 1.428 | 0.000 | 30.64 | 30.64 | 32.64 | 2666.0 | 364295.8 |
-| 32768 | SUCCESS | 8567.1 | 8924.0 | 2.877 | 0.000 | 30.60 | 30.60 | 32.68 | 2845.7 | 442263.8 |
+| 512 | SUCCESS | 7903.4 | 7978.0 | 0.084 | 0.000 | 36.48 | 36.48 | 27.41 | 1596.1 | 17201183.4 |
+| 1024 | SUCCESS | 8126.8 | 8190.0 | 0.113 | 0.000 | 37.57 | 37.57 | 26.62 | 1745.7 | 26558272.9 |
+| 2048 | SUCCESS | 8519.8 | 8624.0 | 0.242 | 0.000 | 47.01 | 47.01 | 21.27 | 2068.4 | 28214847.9 |
+| 4096 | SUCCESS | 8567.2 | 8924.0 | 0.490 | 0.000 | 61.49 | 61.49 | 16.26 | 2628.6 | 31527997.9 |
+| 8192 | SUCCESS | 8567.2 | 8930.0 | 1.139 | 0.000 | 92.91 | 92.91 | 10.76 | 3752.8 | 38154297.9 |
+| 16384 | SUCCESS | 8567.3 | 9008.0 | 2.009 | 0.000 | 149.51 | 149.51 | 6.69 | 5977.7 | 51406897.9 |
+| 32768 | SUCCESS | 8567.4 | 9012.0 | 4.022 | 0.000 | 269.33 | 269.33 | 3.71 | 10460.1 | 77912097.9 |
 
 ![EpiCache Hardware Sweep](../figures/wp3/epicache/hardware_sweep.png)
 
@@ -36,19 +36,19 @@ EpiCache clusters conversational/context history into episodic segments and allo
 
 | Context | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 512 | 0.0000 | 0.0000 | 100.00 |
-| 1024 | 10.5659 | 15.4247 | 21.88 |
-| 2048 | 11.1357 | 15.4249 | 14.06 |
-| 4096 | 12.4710 | 15.2016 | 1.56 |
-| 8192 | 10.6454 | 15.4249 | 12.50 |
-| 16384 | 11.9114 | 15.4249 | 4.69 |
-| 32768 | 12.2879 | 15.4249 | 3.12 |
+| 512 | 11.7434 | 15.4196 | 7.81 |
+| 1024 | 9.7476 | 15.4247 | 29.69 |
+| 2048 | 10.3368 | 15.4249 | 20.31 |
+| 4096 | 6.6473 | 15.2016 | 48.44 |
+| 8192 | 10.6447 | 15.4249 | 25.00 |
+| 16384 | 11.1699 | 15.4249 | 18.75 |
+| 32768 | 10.9223 | 15.4249 | 21.88 |
 
 #### LongMemEval Conversational Sweep
 
 | Context Tier | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 32768 | 13.5135 | 15.4249 | 6.24 |
+| 32768 | 14.2542 | 15.4249 | 4.88 |
 
 ![EpiCache KL Fidelity](../figures/wp3/epicache/kl_fidelity.png)
 
@@ -64,9 +64,9 @@ EpiCache clusters conversational/context history into episodic segments and allo
 | 0.5 | FAIL | FAIL |
 | 0.6 | FAIL | FAIL |
 | 0.7 | FAIL | FAIL |
-| 0.8 | FAIL | FAIL |
-| 0.9 | FAIL | FAIL |
-| **Overall Accuracy** | **0.0%** | **0.0%** |
+| 0.8 | PASS | FAIL |
+| 0.9 | PASS | PASS |
+| **Overall Accuracy** | **20.0%** | **10.0%** |
 
 ### 2.4 LongMemEval & Post-Hoc Diagnostics
 
@@ -74,17 +74,17 @@ EpiCache clusters conversational/context history into episodic segments and allo
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **5.3%** | **8/150** | 91 | 51 | 0 | 8/150 | 0.24 | 3.89 |
+| 32768 | **37.3%** | **56/150** | 43 | 51 | 0 | 65/150 | 0.21 | 3.40 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 26.7% | 90.0% | -63.3% |
-| `cross_session_reasoning` | 30 | 0.0% | 43.3% | -43.3% |
-| `information_update` | 30 | 0.0% | 66.7% | -66.7% |
+| `fact_recall` | 30 | 66.7% | 90.0% | -23.3% |
+| `cross_session_reasoning` | 30 | 3.3% | 43.3% | -40.0% |
+| `information_update` | 30 | 30.0% | 66.7% | -36.7% |
 | `relative_timeframe` | 30 | 0.0% | 30.0% | -30.0% |
-| `unanswerable_refusal` | 30 | 0.0% | 100.0% | -100.0% |
+| `unanswerable_refusal` | 30 | 86.7% | 100.0% | -13.3% |
 
 ![EpiCache LongMemEval Diagnostics](../figures/wp3/epicache/longmem_diagnostics.png)
 
@@ -96,18 +96,18 @@ EpiCache clusters conversational/context history into episodic segments and allo
 
 Tested with num_episodes=4, episode_budget_tokens=1,024, and layer_sensitivity_alpha=2.0. Because episodic clustering operates independently of exact-string needle tokens, isolated facts or passcodes can be pruned when budgets are tight.
 
-On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 0%, 4096: 0%**.
+On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 20%, 4096: 10%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), EpiCache achieves **8/150 (5.3%)** vs. baseline **99/150 (66.0%)**, with **91** quality regressions and mean KV retention ratio **0.24**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), EpiCache achieves **56/150 (37.3%)** vs. baseline **99/150 (66.0%)**, with **43** quality regressions and mean KV retention ratio **0.21**.
 
 ### Pros
 
 - Reduces peak allocated VRAM at 32K by **35.2%** (8567 MB vs. 13225 MB baseline).
-- Decode latency at 32K is faster or at parity with baseline (**30.6 ms/tok** vs. 29.2 ms/tok, 0.95x speed).
 
 ### Cons
 
-- High host-device transfer volume at 32K (**442264 B/tok**, Host RSS Δ = **2846 MB**).
-- Elevated PG-19 logit divergence (mean KL = **9.86**, Top-1 = **22.5%**).
-- NIAH retrieval drops to **0%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **8/150 (5.3%)** vs. 99/150 (66.0%) baseline (**91** quality regressions).
+- Decode latency at 32K is **9.23x slower** than baseline (**269.3 ms/tok** vs. 29.2 ms/tok).
+- High host-device transfer volume at 32K (**77912098 B/tok**, Host RSS Δ = **10460 MB**).
+- Elevated PG-19 logit divergence (mean KL = **10.17**, Top-1 = **24.6%**).
+- NIAH retrieval drops to **10%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]`), confirming loss of early/non-local needle tokens.
+- Degrades LongMemEval semantic accuracy to **56/150 (37.3%)** vs. 99/150 (66.0%) baseline (**43** quality regressions).

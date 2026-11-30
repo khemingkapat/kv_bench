@@ -585,35 +585,39 @@ def build_diagnostic_narrative(
 
     if hw_res:
         r32 = next((r for r in hw_res if r["requested_ctx"] == 32768), hw_res[-1])
-        vram_diff_pct = (r32["peak_alloc_mb"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
-        tpot_ratio = r32["tpot_mean_ms"] / b32["tpot_mean_ms"]
-        if vram_diff_pct < -5.0:
-            pros.append(
-                f"Reduces peak allocated VRAM at 32K by **{abs(vram_diff_pct):.1f}%** "
-                f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)."
-            )
-        elif vram_diff_pct > 5.0:
-            cons.append(
-                f"Increases peak allocated VRAM at 32K by **+{vram_diff_pct:.1f}%** "
-                f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline) due to auxiliary metadata/prefetch buffers."
-            )
-
-        if tpot_ratio <= 1.05:
-            pros.append(
-                f"Decode latency at 32K is faster or at parity with baseline "
-                f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok, {1/tpot_ratio:.2f}x speed)."
-            )
+        if r32.get("status") != "SUCCESS" or r32.get("tpot_mean_ms", 0) <= 0:
+            err_msg = r32.get("error") or r32.get("status", "FAILED")
+            cons.append(f"32K hardware sweep did not complete (**{err_msg}**).")
         else:
-            cons.append(
-                f"Decode latency at 32K is **{tpot_ratio:.2f}x slower** than baseline "
-                f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok)."
-            )
+            vram_diff_pct = (r32["peak_alloc_mb"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
+            tpot_ratio = r32["tpot_mean_ms"] / b32["tpot_mean_ms"]
+            if vram_diff_pct < -5.0:
+                pros.append(
+                    f"Reduces peak allocated VRAM at 32K by **{abs(vram_diff_pct):.1f}%** "
+                    f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)."
+                )
+            elif vram_diff_pct > 5.0:
+                cons.append(
+                    f"Increases peak allocated VRAM at 32K by **+{vram_diff_pct:.1f}%** "
+                    f"({r32['peak_alloc_mb']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline) due to auxiliary metadata/prefetch buffers."
+                )
 
-        if r32["memcpy_bytes_per_token"] > 10000:
-            cons.append(
-                f"High host-device transfer volume at 32K (**{r32['memcpy_bytes_per_token']:.0f} B/tok**, "
-                f"Host RSS Δ = **{r32['host_rss_delta_mb']:.0f} MB**)."
-            )
+            if tpot_ratio <= 1.05:
+                pros.append(
+                    f"Decode latency at 32K is faster or at parity with baseline "
+                    f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok, {1/tpot_ratio:.2f}x speed)."
+                )
+            else:
+                cons.append(
+                    f"Decode latency at 32K is **{tpot_ratio:.2f}x slower** than baseline "
+                    f"(**{r32['tpot_mean_ms']:.1f} ms/tok** vs. {b32['tpot_mean_ms']:.1f} ms/tok)."
+                )
+
+            if r32["memcpy_bytes_per_token"] > 10000:
+                cons.append(
+                    f"High host-device transfer volume at 32K (**{r32['memcpy_bytes_per_token']:.0f} B/tok**, "
+                    f"Host RSS Δ = **{r32['host_rss_delta_mb']:.0f} MB**)."
+                )
     else:
         reasons.append(f"**Hardware Sweep Pending:** `results/{tech['id']}_hardware_pytorch_16gb.json` has not been generated/fetched yet.")
 
@@ -1154,16 +1158,16 @@ def format_dynamic_spotlight(s: dict[str, Any], tech: dict[str, Any], b32: dict[
     upside_parts: list[str] = []
     caveat_parts: list[str] = []
 
-    if s["vram_32k"] is not None:
+    if s["vram_32k"] is not None and s["vram_32k"] > 0:
         vram_pct = (s["vram_32k"] - b32["peak_alloc_mb"]) / b32["peak_alloc_mb"] * 100.0
         if vram_pct < -5.0:
             upside_parts.append(f"**{abs(vram_pct):.1f}% lower 32K VRAM** ({s['vram_32k']:.0f} MB)")
         elif vram_pct > 5.0:
             caveat_parts.append(f"**+{vram_pct:.1f}% higher 32K VRAM** ({s['vram_32k']:.0f} MB vs. {b32['peak_alloc_mb']:.0f} MB baseline)")
     else:
-        caveat_parts.append("32K hardware sweep is pending")
+        caveat_parts.append("32K hardware sweep failed/pending")
 
-    if s["tpot_32k"] is not None:
+    if s["tpot_32k"] is not None and s["tpot_32k"] > 0:
         ratio = s["tpot_32k"] / b32["tpot_mean_ms"]
         if ratio <= 1.05:
             upside_parts.append(f"**{s['tpot_32k']:.1f} ms/tok** decode TPOT ({1/ratio:.2f}× baseline speed)")

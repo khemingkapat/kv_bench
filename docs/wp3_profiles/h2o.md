@@ -2,7 +2,7 @@
 
 **Primary Axis:** `STRUCTURAL` | **All Axes:** `STRUCTURAL` | **Model:** `Qwen3-4B-Instruct-2507` (16.0 GiB Cap, PyTorch Native SDPA)
 
-**Artifact Provenance (SHA-256):** `h2o_hardware_pytorch_16gb.json`: `VERIFIED` (`6de1820c969f…`) | `h2o_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`de2d961ee332…`) | `h2o_niah_pytorch_16gb.json`: `VERIFIED` (`1c7c735501be…`)
+**Artifact Provenance (SHA-256):** `h2o_hardware_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`e6c401a9a45f…`) | `h2o_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`8a68d525516c…`) | `h2o_niah_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`f5a235d49236…`)
 
 ---
 
@@ -20,13 +20,13 @@ H2O partitions the fixed KV budget between a recent local window and a 'heavy-hi
 
 | Context | Status | Peak Alloc (MB) | Peak Reserved (MB) | Warm TTFT (s) | Cold TTFT (s) | TPOT Mean (ms) | TPOT P95 (ms) | Throughput (tok/s) | Host RSS Δ (MB) | Memcpy (B/tok) |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | SUCCESS | 8003.9 | 8118.0 | 0.054 | 0.000 | 23.95 | 23.95 | 41.75 | 4039.0 | 201.8 |
-| 1024 | SUCCESS | 8372.1 | 8466.0 | 0.130 | 0.000 | 23.44 | 23.44 | 42.66 | 4040.5 | 329.8 |
-| 2048 | SUCCESS | 9281.2 | 9348.0 | 0.332 | 0.000 | 44.52 | 44.52 | 22.46 | 4740.5 | 1307095.5 |
-| 4096 | SUCCESS | 9724.4 | 9988.0 | 0.918 | 0.000 | 45.37 | 45.37 | 22.04 | 4884.5 | 1353687.5 |
-| 8192 | SUCCESS | 9724.5 | 9988.0 | 2.085 | 0.000 | 46.12 | 46.12 | 21.68 | 5176.7 | 1446871.5 |
-| 16384 | SUCCESS | 9724.5 | 9990.0 | 4.443 | 0.000 | 45.59 | 45.59 | 21.93 | 5747.9 | 1633239.5 |
-| 32768 | SUCCESS | 9724.6 | 9990.0 | 9.110 | 0.000 | 45.88 | 45.88 | 21.80 | 6873.7 | 2005975.5 |
+| 512 | SUCCESS | 7917.0 | 7998.0 | 0.045 | 0.000 | 20.97 | 20.97 | 47.68 | 1195.0 | 193.9 |
+| 1024 | SUCCESS | 8186.3 | 8226.0 | 0.116 | 0.000 | 20.64 | 20.64 | 48.45 | 1195.2 | 321.9 |
+| 2048 | SUCCESS | 8963.4 | 9030.0 | 0.291 | 0.000 | 24.84 | 24.84 | 40.26 | 1306.4 | 577.9 |
+| 4096 | SUCCESS | 9440.8 | 9694.0 | 0.755 | 0.000 | 24.66 | 24.66 | 40.56 | 1325.8 | 1089.9 |
+| 8192 | SUCCESS | 9440.9 | 9694.0 | 1.682 | 0.000 | 24.83 | 24.83 | 40.28 | 1357.3 | 2113.9 |
+| 16384 | SUCCESS | 9440.9 | 9894.0 | 3.540 | 0.000 | 24.60 | 24.60 | 40.64 | 1424.2 | 4161.9 |
+| 32768 | SUCCESS | 9441.1 | 9894.0 | 7.255 | 0.000 | 24.26 | 24.26 | 41.22 | 1563.5 | 8257.9 |
 
 ![H2O (Heavy-Hitter Oracle) Hardware Sweep](../figures/wp3/h2o/hardware_sweep.png)
 
@@ -38,17 +38,17 @@ H2O partitions the fixed KV budget between a recent local window and a 'heavy-hi
 |---:|---:|---:|---:|
 | 512 | 0.0000 | 0.0000 | 100.00 |
 | 1024 | 0.0000 | 0.0000 | 100.00 |
-| 2048 | 10.9782 | 15.4249 | 20.31 |
-| 4096 | 2.6678 | 15.1387 | 79.69 |
-| 8192 | 9.8161 | 15.4249 | 29.69 |
-| 16384 | 11.8890 | 15.4249 | 14.06 |
-| 32768 | 10.4767 | 15.4249 | 23.44 |
+| 2048 | 0.0296 | 0.7739 | 100.00 |
+| 4096 | 4.0691 | 15.1387 | 68.75 |
+| 8192 | 9.2522 | 15.4249 | 32.81 |
+| 16384 | 12.0312 | 15.4249 | 9.38 |
+| 32768 | 11.9099 | 15.4249 | 10.94 |
 
 #### LongMemEval Conversational Sweep
 
 | Context Tier | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 32768 | 7.6479 | 15.4249 | 47.46 |
+| 32768 | 8.3997 | 15.4249 | 42.50 |
 
 ![H2O (Heavy-Hitter Oracle) KL Fidelity](../figures/wp3/h2o/kl_fidelity.png)
 
@@ -74,7 +74,7 @@ H2O partitions the fixed KV budget between a recent local window and a 'heavy-hi
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **53.3%** | **80/150** | 22 | 48 | 3 | 146/150 | 0.43 | 6.95 |
+| 32768 | **54.0%** | **81/150** | 22 | 47 | 4 | 146/150 | 0.43 | 6.96 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
@@ -82,9 +82,9 @@ H2O partitions the fixed KV budget between a recent local window and a 'heavy-hi
 |---|---:|---:|---:|---:|
 | `fact_recall` | 30 | 86.7% | 90.0% | -3.3% |
 | `cross_session_reasoning` | 30 | 16.7% | 43.3% | -26.7% |
-| `information_update` | 30 | 46.7% | 66.7% | -20.0% |
-| `relative_timeframe` | 30 | 26.7% | 30.0% | -3.3% |
-| `unanswerable_refusal` | 30 | 90.0% | 100.0% | -10.0% |
+| `information_update` | 30 | 53.3% | 66.7% | -13.3% |
+| `relative_timeframe` | 30 | 20.0% | 30.0% | -10.0% |
+| `unanswerable_refusal` | 30 | 93.3% | 100.0% | -6.7% |
 
 ![H2O (Heavy-Hitter Oracle) LongMemEval Diagnostics](../figures/wp3/h2o/longmem_diagnostics.png)
 
@@ -98,16 +98,15 @@ Tested with 1,024 heavy-hitter tokens + 1,024 recent window tokens (2,048 total 
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 20%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), H2O (Heavy-Hitter Oracle) achieves **80/150 (53.3%)** vs. baseline **99/150 (66.0%)**, with **22** quality regressions and mean KV retention ratio **0.43**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), H2O (Heavy-Hitter Oracle) achieves **81/150 (54.0%)** vs. baseline **99/150 (66.0%)**, with **22** quality regressions and mean KV retention ratio **0.43**.
 
 ### Pros
 
-- Reduces peak allocated VRAM at 32K by **26.5%** (9725 MB vs. 13225 MB baseline).
+- Reduces peak allocated VRAM at 32K by **28.6%** (9441 MB vs. 13225 MB baseline).
+- Decode latency at 32K is faster or at parity with baseline (**24.3 ms/tok** vs. 29.2 ms/tok, 1.20x speed).
+- Low PG-19 logit drift (mean KL = **5.33**, Top-1 = **60.3%**).
 
 ### Cons
 
-- Decode latency at 32K is **1.57x slower** than baseline (**45.9 ms/tok** vs. 29.2 ms/tok).
-- High host-device transfer volume at 32K (**2005976 B/tok**, Host RSS Δ = **6874 MB**).
-- Elevated PG-19 logit divergence (mean KL = **6.55**, Top-1 = **52.5%**).
 - NIAH retrieval drops to **20%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **80/150 (53.3%)** vs. 99/150 (66.0%) baseline (**22** quality regressions).
+- Degrades LongMemEval semantic accuracy to **81/150 (54.0%)** vs. 99/150 (66.0%) baseline (**22** quality regressions).

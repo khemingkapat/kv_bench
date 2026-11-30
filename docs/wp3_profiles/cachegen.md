@@ -2,7 +2,7 @@
 
 **Primary Axis:** `STRUCTURAL` | **All Axes:** `STRUCTURAL, SPATIAL` | **Model:** `Qwen3-4B-Instruct-2507` (16.0 GiB Cap, PyTorch Native SDPA)
 
-**Artifact Provenance (SHA-256):** `cachegen_hardware_pytorch_16gb.json`: `VERIFIED` (`acc433feceac…`) | `cachegen_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`d6420e6a6e3f…`) | `cachegen_niah_pytorch_16gb.json`: `VERIFIED` (`67b12f9ee081…`)
+**Artifact Provenance (SHA-256):** `cachegen_hardware_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`bbc742575194…`) | `cachegen_longmem_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`3457a4deb105…`) | `cachegen_niah_pytorch_16gb.json`: `UPDATED (post-manifest re-run)` (`2ddef0076ee5…`)
 
 ---
 
@@ -20,13 +20,13 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 | Context | Status | Peak Alloc (MB) | Peak Reserved (MB) | Warm TTFT (s) | Cold TTFT (s) | TPOT Mean (ms) | TPOT P95 (ms) | Throughput (tok/s) | Host RSS Δ (MB) | Memcpy (B/tok) |
 |---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 512 | SUCCESS | 7891.8 | 7906.0 | 0.064 | 0.000 | 40.66 | 40.66 | 24.59 | 3127.7 | 253.5 |
-| 1024 | SUCCESS | 8101.6 | 8112.0 | 0.095 | 0.000 | 40.99 | 40.99 | 24.40 | 3136.8 | 1888125.5 |
-| 2048 | SUCCESS | 8394.0 | 8436.0 | 0.223 | 0.000 | 40.88 | 40.88 | 24.46 | 3198.5 | 5659266.6 |
-| 4096 | SUCCESS | 8523.5 | 8726.0 | 0.524 | 0.000 | 40.07 | 40.07 | 24.96 | 3255.3 | 11318405.9 |
-| 8192 | SUCCESS | 8753.6 | 9026.0 | 1.338 | 0.000 | 39.97 | 39.97 | 25.02 | 3438.2 | 52794513.2 |
-| 16384 | SUCCESS | 9311.6 | 9646.0 | 3.803 | 0.000 | 43.09 | 43.09 | 23.21 | 3826.7 | 226229415.7 |
-| 32768 | SUCCESS | 10600.2 | 10966.0 | 12.555 | 0.000 | 82.87 | 82.87 | 12.07 | 4535.8 | 935016150.9 |
+| 512 | SUCCESS | 7897.8 | 7912.0 | 0.061 | 0.000 | 33.08 | 33.08 | 30.23 | 1765.2 | 245.8 |
+| 1024 | SUCCESS | 8113.6 | 8122.0 | 0.093 | 0.000 | 33.49 | 33.49 | 29.86 | 1768.0 | 373.8 |
+| 2048 | SUCCESS | 8406.0 | 8452.0 | 0.197 | 0.000 | 33.36 | 33.36 | 29.98 | 1991.1 | 634.9 |
+| 4096 | SUCCESS | 8533.1 | 8732.0 | 0.425 | 0.000 | 33.78 | 33.78 | 29.60 | 2007.6 | 1150.2 |
+| 8192 | SUCCESS | 9059.1 | 9232.0 | 0.988 | 0.000 | 33.69 | 33.69 | 29.68 | 2059.6 | 2185.5 |
+| 16384 | SUCCESS | 9393.3 | 9634.0 | 2.605 | 0.000 | 41.43 | 41.43 | 24.14 | 2149.8 | 4256.0 |
+| 32768 | SUCCESS | 10777.7 | 11214.0 | 7.889 | 0.000 | 80.20 | 80.20 | 12.47 | 2341.3 | 8399.2 |
 
 ![CacheGen Hardware Sweep](../figures/wp3/cachegen/hardware_sweep.png)
 
@@ -36,19 +36,19 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 | Context | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 512 | 12.6342 | 15.4199 | 6.25 |
-| 1024 | 13.0502 | 15.4249 | 6.25 |
-| 2048 | 11.8169 | 15.4248 | 9.38 |
-| 4096 | 13.4983 | 15.2393 | 3.12 |
-| 8192 | 12.2941 | 15.4249 | 9.38 |
-| 16384 | 13.6631 | 15.4249 | 1.56 |
-| 32768 | 13.1353 | 15.4249 | 7.81 |
+| 512 | 10.6693 | 15.3703 | 20.31 |
+| 1024 | 11.5821 | 15.4247 | 17.19 |
+| 2048 | 12.8368 | 15.4249 | 3.12 |
+| 4096 | 13.2767 | 15.2318 | 1.56 |
+| 8192 | 9.6940 | 15.4249 | 25.00 |
+| 16384 | 11.4984 | 15.4249 | 18.75 |
+| 32768 | 10.4492 | 15.4249 | 25.00 |
 
 #### LongMemEval Conversational Sweep
 
 | Context Tier | KL Div Mean | KL Div P99 | Top-1 Agreement (%) |
 |---:|---:|---:|---:|
-| 32768 | 12.7129 | 15.4249 | 11.74 |
+| 32768 | 8.2132 | 15.4424 | 43.38 |
 
 ![CacheGen KL Fidelity](../figures/wp3/cachegen/kl_fidelity.png)
 
@@ -56,17 +56,17 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 | Depth \ Context | 2048 | 4096 |
 |---:|:---:|:---:|
-| 0.0 | FAIL | PASS |
-| 0.1 | FAIL | PASS |
-| 0.2 | PASS | FAIL |
-| 0.3 | FAIL | PASS |
+| 0.0 | PASS | PASS |
+| 0.1 | PASS | PASS |
+| 0.2 | PASS | PASS |
+| 0.3 | PASS | PASS |
 | 0.4 | PASS | PASS |
 | 0.5 | PASS | PASS |
-| 0.6 | FAIL | PASS |
-| 0.7 | FAIL | PASS |
-| 0.8 | FAIL | PASS |
-| 0.9 | PASS | FAIL |
-| **Overall Accuracy** | **40.0%** | **80.0%** |
+| 0.6 | PASS | PASS |
+| 0.7 | PASS | PASS |
+| 0.8 | PASS | PASS |
+| 0.9 | PASS | PASS |
+| **Overall Accuracy** | **100.0%** | **100.0%** |
 
 ### 2.4 LongMemEval & Post-Hoc Diagnostics
 
@@ -74,17 +74,17 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **44.0%** | **66/150** | 36 | 48 | 3 | 45/150 | 1.00 | 6.39 |
+| 32768 | **48.0%** | **72/150** | 31 | 47 | 4 | 45/150 | 1.00 | 6.40 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 46.7% | 90.0% | -43.3% |
-| `cross_session_reasoning` | 30 | 20.0% | 43.3% | -23.3% |
+| `fact_recall` | 30 | 50.0% | 90.0% | -40.0% |
+| `cross_session_reasoning` | 30 | 26.7% | 43.3% | -16.7% |
 | `information_update` | 30 | 50.0% | 66.7% | -16.7% |
-| `relative_timeframe` | 30 | 16.7% | 30.0% | -13.3% |
-| `unanswerable_refusal` | 30 | 86.7% | 100.0% | -13.3% |
+| `relative_timeframe` | 30 | 20.0% | 30.0% | -10.0% |
+| `unanswerable_refusal` | 30 | 93.3% | 100.0% | -6.7% |
 
 ![CacheGen LongMemEval Diagnostics](../figures/wp3/cachegen/longmem_diagnostics.png)
 
@@ -96,18 +96,17 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=2. Aggressive 2-bit quantization in deep layers reduces memory footprint but can degrade fine-grained multi-hop and exact-match retrieval.
 
-On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 40%, 4096: 80%**.
+On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), CacheGen achieves **66/150 (44.0%)** vs. baseline **99/150 (66.0%)**, with **36** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), CacheGen achieves **72/150 (48.0%)** vs. baseline **99/150 (66.0%)**, with **31** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
-- Reduces peak allocated VRAM at 32K by **19.8%** (10600 MB vs. 13225 MB baseline).
+- Reduces peak allocated VRAM at 32K by **18.5%** (10778 MB vs. 13225 MB baseline).
+- Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
 
 ### Cons
 
-- Decode latency at 32K is **2.84x slower** than baseline (**82.9 ms/tok** vs. 29.2 ms/tok).
-- High host-device transfer volume at 32K (**935016151 B/tok**, Host RSS Δ = **4536 MB**).
-- Elevated PG-19 logit divergence (mean KL = **12.87**, Top-1 = **6.2%**).
-- NIAH retrieval drops to **80%** at 4,096 tokens (failing at depths `[0.2, 0.9]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **66/150 (44.0%)** vs. 99/150 (66.0%) baseline (**36** quality regressions).
+- Decode latency at 32K is **2.75x slower** than baseline (**80.2 ms/tok** vs. 29.2 ms/tok).
+- Elevated PG-19 logit divergence (mean KL = **11.43**, Top-1 = **15.8%**).
+- Degrades LongMemEval semantic accuracy to **72/150 (48.0%)** vs. 99/150 (66.0%) baseline (**31** quality regressions).
