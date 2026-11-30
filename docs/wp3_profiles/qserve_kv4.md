@@ -74,17 +74,17 @@ QServe KV4 performs group-wise 4-bit symmetric/asymmetric KV-cache quantization 
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **60.0%** | **90/150** | 12 | 48 | 3 | 143/150 | 1.00 | 4.50 |
+| 32768 | **48.7%** | **73/150** | 29 | 48 | 3 | 143/150 | 1.00 | 4.50 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 86.7% | 90.0% | -3.3% |
-| `cross_session_reasoning` | 30 | 23.3% | 43.3% | -20.0% |
-| `information_update` | 30 | 66.7% | 66.7% | +0.0% |
-| `relative_timeframe` | 30 | 26.7% | 30.0% | -3.3% |
-| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
+| `fact_recall` | 30 | 70.0% | 90.0% | -20.0% |
+| `cross_session_reasoning` | 30 | 20.0% | 43.3% | -23.3% |
+| `information_update` | 30 | 56.7% | 66.7% | -10.0% |
+| `relative_timeframe` | 30 | 13.3% | 30.0% | -16.7% |
+| `unanswerable_refusal` | 30 | 83.3% | 100.0% | -16.7% |
 
 ![QServe KV4 LongMemEval Diagnostics](../figures/wp3/qserve_kv4/longmem_diagnostics.png)
 
@@ -98,15 +98,15 @@ Tested with 4-bit Keys and Values, group_size=32, and smooth_attention_alpha=0.5
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), QServe KV4 achieves **90/150 (60.0%)** vs. baseline **99/150 (66.0%)**, with **12** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), QServe KV4 achieves **73/150 (48.7%)** vs. baseline **99/150 (66.0%)**, with **29** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
 - Reduces peak allocated VRAM at 32K by **23.0%** (10185 MB vs. 13225 MB baseline).
 - Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
-- Preserves strong LongMemEval semantic accuracy (**90/150 = 60.0%** vs. 99/150 = 66.0% baseline; **12** quality regressions).
 
 ### Cons
 
 - Decode latency at 32K is **2.31x slower** than baseline (**67.3 ms/tok** vs. 29.2 ms/tok).
 - Elevated PG-19 logit divergence (mean KL = **12.41**, Top-1 = **8.3%**).
+- Degrades LongMemEval semantic accuracy to **73/150 (48.7%)** vs. 99/150 (66.0%) baseline (**29** quality regressions).

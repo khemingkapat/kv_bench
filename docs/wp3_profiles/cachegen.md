@@ -74,17 +74,17 @@ CacheGen encodes KV tensors using anchor-delta compression (storing periodic anc
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **48.0%** | **72/150** | 31 | 47 | 4 | 45/150 | 1.00 | 6.40 |
+| 32768 | **64.0%** | **96/150** | 10 | 44 | 7 | 146/150 | 1.00 | 6.40 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 50.0% | 90.0% | -40.0% |
-| `cross_session_reasoning` | 30 | 26.7% | 43.3% | -16.7% |
-| `information_update` | 30 | 50.0% | 66.7% | -16.7% |
+| `fact_recall` | 30 | 90.0% | 90.0% | +0.0% |
+| `cross_session_reasoning` | 30 | 36.7% | 43.3% | -6.7% |
+| `information_update` | 30 | 76.7% | 66.7% | +10.0% |
 | `relative_timeframe` | 30 | 20.0% | 30.0% | -10.0% |
-| `unanswerable_refusal` | 30 | 93.3% | 100.0% | -6.7% |
+| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
 
 ![CacheGen LongMemEval Diagnostics](../figures/wp3/cachegen/longmem_diagnostics.png)
 
@@ -98,15 +98,15 @@ Tested with anchor_group_size=10, shallow_bits=8, mid_bits=4, and deep_bits=2. A
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), CacheGen achieves **72/150 (48.0%)** vs. baseline **99/150 (66.0%)**, with **31** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), CacheGen achieves **96/150 (64.0%)** vs. baseline **99/150 (66.0%)**, with **10** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
 - Reduces peak allocated VRAM at 32K by **18.5%** (10778 MB vs. 13225 MB baseline).
 - Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
+- Preserves strong LongMemEval semantic accuracy (**96/150 = 64.0%** vs. 99/150 = 66.0% baseline; **10** quality regressions).
 
 ### Cons
 
 - Decode latency at 32K is **2.75x slower** than baseline (**80.2 ms/tok** vs. 29.2 ms/tok).
 - Elevated PG-19 logit divergence (mean KL = **11.43**, Top-1 = **15.8%**).
-- Degrades LongMemEval semantic accuracy to **72/150 (48.0%)** vs. 99/150 (66.0%) baseline (**31** quality regressions).

@@ -74,17 +74,17 @@ HeadQ compresses Keys aggressively down to 2 bits while storing Values at 4 bits
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **14.7%** | **22/150** | 81 | 47 | 4 | 1/150 | 1.00 | 3.25 |
+| 32768 | **42.7%** | **64/150** | 39 | 47 | 4 | 142/150 | 1.00 | 3.25 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 26.7% | 90.0% | -63.3% |
-| `cross_session_reasoning` | 30 | 3.3% | 43.3% | -40.0% |
-| `information_update` | 30 | 26.7% | 66.7% | -40.0% |
+| `fact_recall` | 30 | 56.7% | 90.0% | -33.3% |
+| `cross_session_reasoning` | 30 | 0.0% | 43.3% | -43.3% |
+| `information_update` | 30 | 56.7% | 66.7% | -10.0% |
 | `relative_timeframe` | 30 | 10.0% | 30.0% | -20.0% |
-| `unanswerable_refusal` | 30 | 6.7% | 100.0% | -93.3% |
+| `unanswerable_refusal` | 30 | 90.0% | 100.0% | -10.0% |
 
 ![HeadQ LongMemEval Diagnostics](../figures/wp3/headq/longmem_diagnostics.png)
 
@@ -98,7 +98,7 @@ Tested with key_bits=2, val_bits=4, pca_rank=4, and sidecode_bits=4. At 2-bit ke
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), HeadQ achieves **22/150 (14.7%)** vs. baseline **99/150 (66.0%)**, with **81** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), HeadQ achieves **64/150 (42.7%)** vs. baseline **99/150 (66.0%)**, with **39** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
@@ -109,4 +109,4 @@ On LongMemEval (150 quantile-sampled official questions at native length up to 3
 
 - Decode latency at 32K is **5.93x slower** than baseline (**172.8 ms/tok** vs. 29.2 ms/tok).
 - Elevated PG-19 logit divergence (mean KL = **12.31**, Top-1 = **11.2%**).
-- Degrades LongMemEval semantic accuracy to **22/150 (14.7%)** vs. 99/150 (66.0%) baseline (**81** quality regressions).
+- Degrades LongMemEval semantic accuracy to **64/150 (42.7%)** vs. 99/150 (66.0%) baseline (**39** quality regressions).

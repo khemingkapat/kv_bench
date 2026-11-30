@@ -75,17 +75,17 @@ ArkVale organizes the KV cache into fixed-size pages offloaded to CPU RAM and ma
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **64.7%** | **97/150** | 7 | 46 | 5 | 144/150 | 0.46 | 7.44 |
+| 32768 | **45.3%** | **68/150** | 34 | 48 | 3 | 101/150 | 0.46 | 7.44 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 93.3% | 90.0% | +3.3% |
-| `cross_session_reasoning` | 30 | 36.7% | 43.3% | -6.7% |
-| `information_update` | 30 | 66.7% | 66.7% | +0.0% |
-| `relative_timeframe` | 30 | 30.0% | 30.0% | +0.0% |
-| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
+| `fact_recall` | 30 | 83.3% | 90.0% | -6.7% |
+| `cross_session_reasoning` | 30 | 23.3% | 43.3% | -20.0% |
+| `information_update` | 30 | 36.7% | 66.7% | -30.0% |
+| `relative_timeframe` | 30 | 10.0% | 30.0% | -20.0% |
+| `unanswerable_refusal` | 30 | 73.3% | 100.0% | -26.7% |
 
 ![ArkVale LongMemEval Diagnostics](../figures/wp3/arkvale/longmem_diagnostics.png)
 
@@ -99,14 +99,14 @@ Tested with page_size=16, active_pages_budget=16, and exempt_early_layers=2. Whi
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), ArkVale achieves **97/150 (64.7%)** vs. baseline **99/150 (66.0%)**, with **7** quality regressions and mean KV retention ratio **0.46**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), ArkVale achieves **68/150 (45.3%)** vs. baseline **99/150 (66.0%)**, with **34** quality regressions and mean KV retention ratio **0.46**.
 
 ### Pros
 
 - Low PG-19 logit drift (mean KL = **0.95**, Top-1 = **93.0%**).
 - Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
-- Preserves strong LongMemEval semantic accuracy (**97/150 = 64.7%** vs. 99/150 = 66.0% baseline; **7** quality regressions).
 
 ### Cons
 
 - 32K hardware sweep did not complete (**Subprocess terminated with exit code -9**).
+- Degrades LongMemEval semantic accuracy to **68/150 (45.3%)** vs. 99/150 (66.0%) baseline (**34** quality regressions).

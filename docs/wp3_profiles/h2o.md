@@ -74,17 +74,17 @@ H2O partitions the fixed KV budget between a recent local window and a 'heavy-hi
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **54.0%** | **81/150** | 22 | 47 | 4 | 146/150 | 0.43 | 6.96 |
+| 32768 | **54.7%** | **82/150** | 19 | 49 | 2 | 147/150 | 0.43 | 6.96 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 86.7% | 90.0% | -3.3% |
+| `fact_recall` | 30 | 90.0% | 90.0% | +0.0% |
 | `cross_session_reasoning` | 30 | 16.7% | 43.3% | -26.7% |
 | `information_update` | 30 | 53.3% | 66.7% | -13.3% |
-| `relative_timeframe` | 30 | 20.0% | 30.0% | -10.0% |
-| `unanswerable_refusal` | 30 | 93.3% | 100.0% | -6.7% |
+| `relative_timeframe` | 30 | 23.3% | 30.0% | -6.7% |
+| `unanswerable_refusal` | 30 | 90.0% | 100.0% | -10.0% |
 
 ![H2O (Heavy-Hitter Oracle) LongMemEval Diagnostics](../figures/wp3/h2o/longmem_diagnostics.png)
 
@@ -98,7 +98,7 @@ Tested with 1,024 heavy-hitter tokens + 1,024 recent window tokens (2,048 total 
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 20%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), H2O (Heavy-Hitter Oracle) achieves **81/150 (54.0%)** vs. baseline **99/150 (66.0%)**, with **22** quality regressions and mean KV retention ratio **0.43**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), H2O (Heavy-Hitter Oracle) achieves **82/150 (54.7%)** vs. baseline **99/150 (66.0%)**, with **19** quality regressions and mean KV retention ratio **0.43**.
 
 ### Pros
 
@@ -109,4 +109,4 @@ On LongMemEval (150 quantile-sampled official questions at native length up to 3
 ### Cons
 
 - NIAH retrieval drops to **20%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **81/150 (54.0%)** vs. 99/150 (66.0%) baseline (**22** quality regressions).
+- Degrades LongMemEval semantic accuracy to **82/150 (54.7%)** vs. 99/150 (66.0%) baseline (**19** quality regressions).

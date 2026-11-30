@@ -74,17 +74,17 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **66.7%** | **100/150** | 2 | 48 | 3 | 144/150 | 1.00 | 16.00 |
+| 32768 | **15.3%** | **23/150** | 77 | 50 | 1 | 54/150 | 1.00 | 16.00 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 90.0% | 90.0% | +0.0% |
-| `cross_session_reasoning` | 30 | 50.0% | 43.3% | +6.7% |
-| `information_update` | 30 | 66.7% | 66.7% | +0.0% |
-| `relative_timeframe` | 30 | 30.0% | 30.0% | +0.0% |
-| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
+| `fact_recall` | 30 | 30.0% | 90.0% | -60.0% |
+| `cross_session_reasoning` | 30 | 0.0% | 43.3% | -43.3% |
+| `information_update` | 30 | 3.3% | 66.7% | -63.3% |
+| `relative_timeframe` | 30 | 10.0% | 30.0% | -20.0% |
+| `unanswerable_refusal` | 30 | 33.3% | 100.0% | -66.7% |
 
 ![InfiniGen LongMemEval Diagnostics](../figures/wp3/infinigen/longmem_diagnostics.png)
 
@@ -98,14 +98,15 @@ Tested with k_proxy_ratio=0.3, alpha_threshold=4.0, and max_budget_ratio=0.35. M
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 0%, 4096: 0%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), InfiniGen achieves **100/150 (66.7%)** vs. baseline **99/150 (66.0%)**, with **2** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), InfiniGen achieves **23/150 (15.3%)** vs. baseline **99/150 (66.0%)**, with **77** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
-- Preserves strong LongMemEval semantic accuracy (**100/150 = 66.7%** vs. 99/150 = 66.0% baseline; **2** quality regressions).
+- No clear advantage observed over baseline in the current run.
 
 ### Cons
 
 - 32K hardware sweep did not complete (**Subprocess terminated with exit code -9**).
 - Elevated PG-19 logit divergence (mean KL = **6.39**, Top-1 = **5.3%**).
 - NIAH retrieval drops to **0%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`), confirming loss of early/non-local needle tokens.
+- Degrades LongMemEval semantic accuracy to **23/150 (15.3%)** vs. 99/150 (66.0%) baseline (**77** quality regressions).

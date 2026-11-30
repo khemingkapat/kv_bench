@@ -74,17 +74,17 @@ FlexGen-KV tiers the KV cache across GPU VRAM and host CPU RAM, keeping a bounde
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **60.7%** | **91/150** | 14 | 45 | 6 | 146/150 | 1.00 | 16.00 |
+| 32768 | **61.3%** | **92/150** | 15 | 43 | 8 | 148/150 | 1.00 | 16.00 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
 | `fact_recall` | 30 | 90.0% | 90.0% | +0.0% |
-| `cross_session_reasoning` | 30 | 30.0% | 43.3% | -13.3% |
-| `information_update` | 30 | 66.7% | 66.7% | +0.0% |
-| `relative_timeframe` | 30 | 26.7% | 30.0% | -3.3% |
-| `unanswerable_refusal` | 30 | 90.0% | 100.0% | -10.0% |
+| `cross_session_reasoning` | 30 | 26.7% | 43.3% | -16.7% |
+| `information_update` | 30 | 70.0% | 66.7% | +3.3% |
+| `relative_timeframe` | 30 | 33.3% | 30.0% | +3.3% |
+| `unanswerable_refusal` | 30 | 86.7% | 100.0% | -13.3% |
 
 ![FlexGen-KV LongMemEval Diagnostics](../figures/wp3/flexgen_kv/longmem_diagnostics.png)
 
@@ -98,13 +98,13 @@ Tested with gpu_cache_tokens=1,024, cpu_cache_tokens=32,768, group_size=64, and 
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), FlexGen-KV achieves **91/150 (60.7%)** vs. baseline **99/150 (66.0%)**, with **14** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), FlexGen-KV achieves **92/150 (61.3%)** vs. baseline **99/150 (66.0%)**, with **15** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
 - Reduces peak allocated VRAM at 32K by **34.9%** (8609 MB vs. 13225 MB baseline).
 - Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
-- Preserves strong LongMemEval semantic accuracy (**91/150 = 60.7%** vs. 99/150 = 66.0% baseline; **14** quality regressions).
+- Preserves strong LongMemEval semantic accuracy (**92/150 = 61.3%** vs. 99/150 = 66.0% baseline; **15** quality regressions).
 
 ### Cons
 

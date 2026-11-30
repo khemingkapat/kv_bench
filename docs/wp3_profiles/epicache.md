@@ -74,15 +74,15 @@ EpiCache clusters conversational/context history into episodic segments and allo
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **37.3%** | **56/150** | 43 | 51 | 0 | 65/150 | 0.21 | 3.40 |
+| 32768 | **28.7%** | **43/150** | 58 | 49 | 2 | 75/150 | 0.21 | 3.40 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
-| `fact_recall` | 30 | 66.7% | 90.0% | -23.3% |
-| `cross_session_reasoning` | 30 | 3.3% | 43.3% | -40.0% |
-| `information_update` | 30 | 30.0% | 66.7% | -36.7% |
+| `fact_recall` | 30 | 36.7% | 90.0% | -53.3% |
+| `cross_session_reasoning` | 30 | 6.7% | 43.3% | -36.7% |
+| `information_update` | 30 | 13.3% | 66.7% | -53.3% |
 | `relative_timeframe` | 30 | 0.0% | 30.0% | -30.0% |
 | `unanswerable_refusal` | 30 | 86.7% | 100.0% | -13.3% |
 
@@ -98,7 +98,7 @@ Tested with num_episodes=4, episode_budget_tokens=1,024, and layer_sensitivity_a
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 20%, 4096: 10%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), EpiCache achieves **56/150 (37.3%)** vs. baseline **99/150 (66.0%)**, with **43** quality regressions and mean KV retention ratio **0.21**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), EpiCache achieves **43/150 (28.7%)** vs. baseline **99/150 (66.0%)**, with **58** quality regressions and mean KV retention ratio **0.21**.
 
 ### Pros
 
@@ -110,4 +110,4 @@ On LongMemEval (150 quantile-sampled official questions at native length up to 3
 - High host-device transfer volume at 32K (**77912098 B/tok**, Host RSS Δ = **10460 MB**).
 - Elevated PG-19 logit divergence (mean KL = **10.17**, Top-1 = **24.6%**).
 - NIAH retrieval drops to **10%** at 4,096 tokens (failing at depths `[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]`), confirming loss of early/non-local needle tokens.
-- Degrades LongMemEval semantic accuracy to **56/150 (37.3%)** vs. 99/150 (66.0%) baseline (**43** quality regressions).
+- Degrades LongMemEval semantic accuracy to **43/150 (28.7%)** vs. 99/150 (66.0%) baseline (**58** quality regressions).

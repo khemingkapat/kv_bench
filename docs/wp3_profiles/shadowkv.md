@@ -74,17 +74,17 @@ ShadowKV keeps low-rank SVD-compressed Key representations and sparse outlier ch
 
 | Context Ceiling | Semantic Acc | Pass / Total | Quality Regressions | Baseline Limitations | Unexpected Gains | EOS Clean Stops | Mean Retention | Eff. Bitwidth |
 |---:|---:|:---:|---:|---:|---:|:---:|---:|---:|
-| 32768 | **66.7%** | **100/150** | 3 | 47 | 4 | 143/150 | 1.00 | 16.00 |
+| 32768 | **63.3%** | **95/150** | 7 | 48 | 3 | 140/150 | 1.00 | 16.00 |
 
 #### 5-Capability Semantic Accuracy Breakdown (30 Official Questions / Capability)
 
 | Capability | Samples | Technique Acc | Baseline Acc | Δ vs. Baseline |
 |---|---:|---:|---:|---:|
 | `fact_recall` | 30 | 93.3% | 90.0% | +3.3% |
-| `cross_session_reasoning` | 30 | 43.3% | 43.3% | +0.0% |
+| `cross_session_reasoning` | 30 | 33.3% | 43.3% | -10.0% |
 | `information_update` | 30 | 63.3% | 66.7% | -3.3% |
-| `relative_timeframe` | 30 | 33.3% | 30.0% | +3.3% |
-| `unanswerable_refusal` | 30 | 100.0% | 100.0% | +0.0% |
+| `relative_timeframe` | 30 | 30.0% | 30.0% | +0.0% |
+| `unanswerable_refusal` | 30 | 96.7% | 100.0% | -3.3% |
 
 ![ShadowKV LongMemEval Diagnostics](../figures/wp3/shadowkv/longmem_diagnostics.png)
 
@@ -98,12 +98,12 @@ Tested with svd_rank=160, chunk_size=8, topk_chunks=256, and outlier_ratio=0.003
 
 On the 2D NIAH diagnostic sweep, exact-match retrieval across depths 0.0–0.9 is **2048: 100%, 4096: 100%**.
 
-On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), ShadowKV achieves **100/150 (66.7%)** vs. baseline **99/150 (66.0%)**, with **3** quality regressions and mean KV retention ratio **1.00**.
+On LongMemEval (150 quantile-sampled official questions at native length up to 32K, chat-templated, `max_tokens=128`, semantically graded), ShadowKV achieves **95/150 (63.3%)** vs. baseline **99/150 (66.0%)**, with **7** quality regressions and mean KV retention ratio **1.00**.
 
 ### Pros
 
 - Achieves **100% NIAH exact-match retrieval** across all depths (0.0–0.9) at both 2,048 and 4,096 context lengths.
-- Preserves strong LongMemEval semantic accuracy (**100/150 = 66.7%** vs. 99/150 = 66.0% baseline; **3** quality regressions).
+- Preserves strong LongMemEval semantic accuracy (**95/150 = 63.3%** vs. 99/150 = 66.0% baseline; **7** quality regressions).
 
 ### Cons
 
