@@ -26,9 +26,11 @@ ArkVale organizes the KV cache into fixed-size pages offloaded to CPU RAM and ma
 | 4096 | SUCCESS | 8897.2 | 9054.0 | 0.422 | 0.000 | 384.11 | 384.11 | 2.60 | 6953.9 | 63806853.9 |
 | 8192 | SUCCESS | 9507.2 | 9834.0 | 1.099 | 0.000 | 448.38 | 448.38 | 2.23 | 10294.9 | 90648325.9 |
 | 16384 | SUCCESS | 10761.0 | 11654.0 | 3.269 | 0.000 | 524.22 | 524.22 | 1.91 | 15742.4 | 124588677.9 |
-| 32768 | FAILED | 0.0 | 0.0 | 0.000 | 0.000 | 0.00 | 0.00 | 0.00 | 0.0 | 0.0 |
+| 32768 | FAILED | — | — | — | — | — | — | — | — | — |
 
 ![ArkVale Hardware Sweep](../figures/wp3/arkvale/hardware_sweep.png)
+
+> **Missing Data Note:** Context(s) `32768` (Subprocess terminated with exit code -9) did not complete (host OOM / process terminated) and are shown as missing (`—`) rather than plotted as `0`.
 
 ### 2.2 KL Divergence & Logit Fidelity
 

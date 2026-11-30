@@ -22,8 +22,8 @@ This executive report synthesizes empirical results across all 11 reproduced KV-
 | WP3-6 | **FlexGen-KV** | `SPATIAL` | 8609 | 7111.3 | 3672 | 611466026 | 10.66 | 10.09 | 100% / 100% | 91/150 (60.7%) | 14 | [Profile](wp3_profiles/flexgen_kv.md) |
 | WP3-7 | **ShadowKV** | `SPATIAL` | 13225 | 145.2 | 6645 | 197004474 | 8.15 | 5.87 | 100% / 100% | 100/150 (66.7%) | 3 | [Profile](wp3_profiles/shadowkv.md) |
 | WP3-8 | **CacheGen** | `STRUCTURAL` | 10778 | 80.2 | 2341 | 8399 | 11.43 | 8.21 | 100% / 100% | 72/150 (48.0%) | 31 | [Profile](wp3_profiles/cachegen.md) |
-| WP3-9 | **InfiniGen** | `SPATIAL` | 0 | 0.0 | 0 | 0 | 6.39 | 8.98 | 0% / 0% | 100/150 (66.7%) | 2 | [Profile](wp3_profiles/infinigen.md) |
-| WP3-10 | **ArkVale** | `STRUCTURAL` | 0 | 0.0 | 0 | 0 | 0.95 | 6.63 | 100% / 100% | 97/150 (64.7%) | 7 | [Profile](wp3_profiles/arkvale.md) |
+| WP3-9 | **InfiniGen** | `SPATIAL` | — *(Failed/OOM)* | — *(Failed/OOM)* | — *(Failed/OOM)* | — *(Failed/OOM)* | 6.39 | 8.98 | 0% / 0% | 100/150 (66.7%) | 2 | [Profile](wp3_profiles/infinigen.md) |
+| WP3-10 | **ArkVale** | `STRUCTURAL` | — *(Failed/OOM)* | — *(Failed/OOM)* | — *(Failed/OOM)* | — *(Failed/OOM)* | 0.95 | 6.63 | 100% / 100% | 97/150 (64.7%) | 7 | [Profile](wp3_profiles/arkvale.md) |
 | WP3-11 | **EpiCache** | `STRUCTURAL` | 8567 | 269.3 | 10460 | 77912098 | 10.17 | 14.25 | 20% / 10% | 56/150 (37.3%) | 43 | [Profile](wp3_profiles/epicache.md) |
 
 ---
@@ -91,7 +91,11 @@ This executive report synthesizes empirical results across all 11 reproduced KV-
 
 ![WP-3 Pareto Trade-Off](figures/wp3/overview/pareto_vram_vs_quality.png)
 
+> **Note on Missing 32K Results:** **InfiniGen** (failed at 16384, 32768: Subprocess terminated with exit code -9); **ArkVale** (failed at 32768: Subprocess terminated with exit code -9). Omitted from 32K charts rather than plotted as `0`.
+
 ![WP-3 Decode Latency Overview](figures/wp3/overview/tpot_overview_32k.png)
+
+> **Note on Missing 32K Results:** **InfiniGen** (failed at 16384, 32768: Subprocess terminated with exit code -9); **ArkVale** (failed at 32768: Subprocess terminated with exit code -9). Omitted from 32K charts rather than plotted as `0`.
 
 ![WP-3 LongMemEval Ranking](figures/wp3/overview/longmem_overview.png)
 
@@ -101,6 +105,6 @@ This executive report synthesizes empirical results across all 11 reproduced KV-
 
 ## 4. Key Takeaways for WP-4 (3-Axis Co-Optimization)
 
-1. **Lowest Memory & Fastest Decode Come from Structural Eviction, at the Cost of NIAH Recall:** `InfiniGen` achieves the lowest 32K VRAM (**0 MB**) and `InfiniGen` achieves the fastest 32K decode (**0.0 ms/tok**), but both lose non-local needles at 4K.
-2. **4-Bit KV Quantization Preserves Full-Context Recall Without Catastrophic Overhead:** `ArkVale` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **0 MB** 32K VRAM and **0.0 ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization as the safest *Structural* baseline for WP-4.
+1. **Lowest Memory & Fastest Decode Come from Structural Eviction, at the Cost of NIAH Recall:** `EpiCache` achieves the lowest 32K VRAM (**8567 MB**) and `StreamingLLM` achieves the fastest 32K decode (**20.9 ms/tok**), but both lose non-local needles at 4K.
+2. **4-Bit KV Quantization Preserves Full-Context Recall Without Catastrophic Overhead:** `QServe KV4` preserves **100% NIAH** exact-match retrieval (2K & 4K) with **10185 MB** 32K VRAM and **67.3 ms/tok** TPOT (fastest among 100%-NIAH structural methods), establishing 4-bit group quantization as the safest *Structural* baseline for WP-4.
 3. **Spatial Offloading Must Control PCIe & Auxiliary Buffer Overhead:** Offloading techniques (`FlexGen-KV`, `ArkVale`, `ShadowKV`, `InfiniGen`) preserve 100% NIAH at 2K/4K, but high PCIe transfer volume or auxiliary prefetch buffers can erode VRAM or TPOT gains if left uncoordinated.

@@ -25,10 +25,12 @@ InfiniGen speculatively prefetches important KV blocks from CPU memory one layer
 | 2048 | SUCCESS | 8671.5 | 8850.0 | 0.667 | 0.000 | 62.49 | 62.49 | 16.00 | 3085.3 | 47041741.6 |
 | 4096 | SUCCESS | 9103.6 | 9450.0 | 1.063 | 0.000 | 164.19 | 164.19 | 6.09 | 6197.2 | 231949922.9 |
 | 8192 | SUCCESS | 9965.3 | 10330.0 | 2.203 | 0.000 | 183.19 | 183.19 | 5.46 | 9052.6 | 297985049.5 |
-| 16384 | FAILED | 0.0 | 0.0 | 0.000 | 0.000 | 0.00 | 0.00 | 0.00 | 0.0 | 0.0 |
-| 32768 | FAILED | 0.0 | 0.0 | 0.000 | 0.000 | 0.00 | 0.00 | 0.00 | 0.0 | 0.0 |
+| 16384 | FAILED | — | — | — | — | — | — | — | — | — |
+| 32768 | FAILED | — | — | — | — | — | — | — | — | — |
 
 ![InfiniGen Hardware Sweep](../figures/wp3/infinigen/hardware_sweep.png)
+
+> **Missing Data Note:** Context(s) `16384` (Subprocess terminated with exit code -9), `32768` (Subprocess terminated with exit code -9) did not complete (host OOM / process terminated) and are shown as missing (`—`) rather than plotted as `0`.
 
 ### 2.2 KL Divergence & Logit Fidelity
 
