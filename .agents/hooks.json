@@ -1,0 +1,16 @@
+{
+  "shell-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/shell_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
