@@ -24,9 +24,11 @@ results/*
 !results/longmem_baseline_16gb.json
 !results/longmem_baseline_pytorch_16gb.json
 
-# Ignore agents directory except for AGENTS.md
+# Ignore local machine-specific agent tooling and rules, except tracked shell-guard hook
 .agents/*
-!.agents/AGENTS.md
+!.agents/hooks.json
+!.agents/hooks/
+!.agents/hooks/*
 results/profiler_trace_phase3/
 
 *.ignore.*
